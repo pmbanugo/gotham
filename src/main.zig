@@ -6,11 +6,24 @@ const std = @import("std");
 const lib = @import("gotham_lib");
 const usockets = @import("c_import.zig").c;
 const parser = @import("parser.zig");
+const backpressure = @import("backpressure.zig");
 
 const log = std.log.scoped(.gotham);
 
 // We're not using SSL for this example
 const SSL = 1;
+
+// Multi-tier write system types (Phase 2)
+const SendBufferAttribute = enum {
+    needs_nothing, // Cork buffer success - no further action needed
+    needs_uncork, // Cork buffer used - needs flush
+    needs_drain, // Must use socket buffer - backpressure detected
+};
+
+const SendBufferResult = struct {
+    buffer: []u8,
+    attribute: SendBufferAttribute,
+};
 
 // HttpResponse state flags
 const HTTP_STATUS_WRITTEN: u8 = 1 << 0;
@@ -214,27 +227,152 @@ const HttpResponse = struct {
         loop_data.uncork(self.socket);
     }
 
-    // Efficient write - tries cork buffer first, then direct syscall
-    fn writeEfficiently(self: *HttpResponse, data: []const u8) bool {
-        if (data.len == 0) return true;
-
+    /// Get optimal send buffer strategy following uWebSockets pattern (Phase 2)
+    /// Returns buffer and strategy for writing data efficiently
+    fn getSendBuffer(self: *HttpResponse, size: usize) !SendBufferResult {
         const socket_context = usockets.us_socket_context(SSL, self.socket);
         const loop = usockets.us_socket_context_loop(SSL, socket_context);
         const loop_data = getLoopData(loop.?);
 
-        // If this socket is corked, try to use cork buffer
-        if (loop_data.corked_socket == self.socket) {
-            if (loop_data.getCorkBuffer(@intCast(data.len))) |buffer| {
-                @memcpy(buffer[0..data.len], data);
-                return true; // Successfully buffered
-            }
-            // Cork buffer full, flush and continue to direct write
-            loop_data.flushCork();
-        }
+        // Get the socket's backpressure buffer
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        const existing_backpressure = http_socket.buffer.length();
 
-        // Direct syscall
-        const result = usockets.us_socket_write(SSL, self.socket, data.ptr, @intCast(data.len), 0);
-        return result != 0; // Return false if write would block (future backpressure handling)
+        // First step: determine if we already have backpressure or not
+        if (existing_backpressure == 0 and (self.isCorked() or self.canCork()) and
+            (loop_data.cork_offset + size < CORK_BUFFER_SIZE))
+        {
+
+            // Fast path: use cork buffer
+            if (self.isCorked()) {
+                const send_buffer = loop_data.cork_buffer[loop_data.cork_offset .. loop_data.cork_offset + size];
+                loop_data.cork_offset += @intCast(size);
+                return SendBufferResult{
+                    .buffer = send_buffer,
+                    .attribute = .needs_nothing,
+                };
+            } else {
+                // Auto-cork and use cork buffer
+                self.corkUnchecked();
+                const send_buffer = loop_data.cork_buffer[loop_data.cork_offset .. loop_data.cork_offset + size];
+                loop_data.cork_offset += @intCast(size);
+                return SendBufferResult{
+                    .buffer = send_buffer,
+                    .attribute = .needs_uncork,
+                };
+            }
+        } else {
+            // Slow path: use socket buffer for backpressure handling
+
+            // If we're corked and there's data in cork buffer, save our offset
+            var our_cork_offset: u32 = 0;
+            if (self.isCorked() and loop_data.cork_offset > 0) {
+                our_cork_offset = loop_data.cork_offset;
+                loop_data.cork_offset = 0;
+            }
+
+            // Resize socket buffer to accommodate new data
+            const total_needed = our_cork_offset + existing_backpressure + size;
+            try http_socket.buffer.resize(total_needed);
+
+            // Slice to the socket's buffer
+            const socket_buffer_data = http_socket.buffer.dataMut();
+
+            // Copy cork buffer data to socket buffer if needed
+            if (our_cork_offset > 0) {
+                @memcpy(socket_buffer_data[existing_backpressure .. existing_backpressure + our_cork_offset], loop_data.cork_buffer[0..our_cork_offset]);
+            }
+
+            // Return pointer to where new data should be written
+            const write_offset = our_cork_offset + existing_backpressure;
+            return SendBufferResult{
+                .buffer = socket_buffer_data[write_offset .. write_offset + size],
+                .attribute = .needs_drain,
+            };
+        }
+    }
+
+    /// Check if this response is corked
+    fn isCorked(self: *HttpResponse) bool {
+        const socket_context = usockets.us_socket_context(SSL, self.socket);
+        const loop = usockets.us_socket_context_loop(SSL, socket_context);
+        const loop_data = getLoopData(loop.?);
+        return loop_data.corked_socket == self.socket;
+    }
+
+    /// Check if we can cork (cork is available)
+    fn canCork(self: *HttpResponse) bool {
+        const socket_context = usockets.us_socket_context(SSL, self.socket);
+        const loop = usockets.us_socket_context_loop(SSL, socket_context);
+        const loop_data = getLoopData(loop.?);
+        return loop_data.corked_socket == null;
+    }
+
+    /// Cork without safety checks (internal use)
+    fn corkUnchecked(self: *HttpResponse) void {
+        const socket_context = usockets.us_socket_context(SSL, self.socket);
+        const loop = usockets.us_socket_context_loop(SSL, socket_context);
+        const loop_data = getLoopData(loop.?);
+        loop_data.corked_socket = self.socket;
+    }
+
+    // Enhanced multi-tier write system (Phase 2)
+    fn writeEfficiently(self: *HttpResponse, data: []const u8) bool {
+        if (data.len == 0) return true;
+
+        // Use sophisticated buffer strategy
+        const send_result = self.getSendBuffer(data.len) catch return false;
+
+        // Copy data to the determined buffer
+        @memcpy(send_result.buffer, data);
+
+        // Handle the required action based on strategy
+        switch (send_result.attribute) {
+            .needs_nothing => {
+                // Cork buffer used, no further action needed
+                return true;
+            },
+            .needs_uncork => {
+                // Cork buffer used but needs to be flushed
+                const socket_context = usockets.us_socket_context(SSL, self.socket);
+                const loop = usockets.us_socket_context_loop(SSL, socket_context);
+                const loop_data = getLoopData(loop.?);
+                loop_data.flushCork();
+                return true;
+            },
+            .needs_drain => {
+                // Socket buffer used - attempt to drain immediately
+                return self.drainSocketBuffer();
+            },
+        }
+    }
+
+    /// Attempt to drain the socket buffer (Phase 2)
+    fn drainSocketBuffer(self: *HttpResponse) bool {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+
+        if (http_socket.buffer.isEmpty()) return true;
+
+        const buffer_data = http_socket.buffer.data();
+        const result = usockets.us_socket_write(SSL, self.socket, buffer_data.ptr, @intCast(buffer_data.len), 0);
+
+        if (result > 0) {
+            // Successfully wrote some data
+            http_socket.buffer.erase(@intCast(result));
+
+            if (http_socket.buffer.isEmpty()) {
+                // All data written successfully
+                return true;
+            } else {
+                // Partial write - backpressure detected
+                // TODO: Phase 4 will set up onWritable callback here
+                return false;
+            }
+        } else {
+            // Write would block - backpressure detected
+            // TODO: Phase 4 will set up onWritable callback here
+            return false;
+        }
     }
 
     pub fn writeStatus(self: *HttpResponse, status: HttpStatus) *HttpResponse {
@@ -363,6 +501,41 @@ const HttpResponse = struct {
 // HTTP socket extension data
 const HttpSocket = struct {
     response: ?*HttpResponse = null, // TODO: Use for queued writes in backpressure handling
+
+    // Advanced backpressure system (Phase 1 enhancement)
+    buffer: backpressure.BackPressure,
+    offset: u64 = 0, // Outgoing offset for write tracking
+
+    // Callback functions for backpressure handling (Phase 4)
+    on_writable: ?*const fn (*HttpResponse, u64) bool = null,
+    on_aborted: ?*const fn (*HttpResponse) void = null,
+
+    // Metrics for timeout and performance tracking
+    received_bytes_per_timeout: u32 = 0,
+
+    pub fn init(allocator: std.mem.Allocator) HttpSocket {
+        return HttpSocket{
+            .buffer = backpressure.BackPressure.init(allocator),
+        };
+    }
+
+    pub fn deinit(self: *HttpSocket) void {
+        self.buffer.deinit();
+    }
+
+    /// Get the buffered amount in bytes (effective length)
+    pub fn getBufferedAmount(self: *const HttpSocket) u32 {
+        return @intCast(self.buffer.length());
+    }
+
+    /// Mark response as done and clean up callbacks (following uWebSockets markDone pattern)
+    pub fn markDone(self: *HttpSocket) void {
+        self.on_aborted = null;
+        self.on_writable = null;
+        // Clear any pending data
+        self.buffer.clear();
+        self.offset = 0;
+    }
 };
 
 // HTTP context extension data
@@ -398,6 +571,12 @@ fn onHttpSocketWritable(socket: ?*usockets.us_socket_t) callconv(.C) ?*usockets.
 fn onHttpSocketClose(socket: ?*usockets.us_socket_t, code: i32, reason: ?*anyopaque) callconv(.C) ?*usockets.us_socket_t {
     _ = code;
     _ = reason;
+
+    // Clean up HttpSocket BackPressure system
+    const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, socket)));
+    http_socket.markDone();
+    http_socket.deinit();
+
     log.debug("Client disconnected", .{});
     return socket;
 }
@@ -484,6 +663,14 @@ fn onHttpSocketOpen(socket: ?*usockets.us_socket_t, is_client: i32, ip: [*c]u8, 
     _ = is_client;
     _ = ip;
     _ = ip_length;
+
+    // Get the allocator from context
+    const http_context_ext: *HttpContext = @ptrCast(@alignCast(usockets.us_socket_context_ext(SSL, usockets.us_socket_context(SSL, socket.?))));
+    const allocator = http_context_ext.backing_allocator;
+
+    // Initialize HttpSocket with BackPressure system
+    const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, socket)));
+    http_socket.* = HttpSocket.init(allocator);
 
     // Timeout idle HTTP connections
     usockets.us_socket_timeout(SSL, socket, 30);
