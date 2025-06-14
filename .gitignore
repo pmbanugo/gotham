@@ -6,3 +6,4 @@ zig-out/
 # personal
 backup/
 todo.md
+.vscode/
