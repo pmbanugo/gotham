@@ -85,6 +85,55 @@ fn getLoopData(loop: *usockets.us_loop_t) *LoopData {
 /// Memory allocated with it will be automatically freed after the handler returns.
 const HttpRequestHandler = *const fn (arena_allocator: std.mem.Allocator, request: *const parser.HttpRequest, response: *HttpResponse) void;
 
+// Example usage of Phase 4 onWritable callback system:
+//
+// fn streamingHandler(arena_allocator: std.mem.Allocator, request: *const parser.HttpRequest, response: *HttpResponse) void {
+//     _ = arena_allocator;
+//     _ = request;
+//
+//     // Set up streaming response with backpressure handling
+//     _ = response.writeStatus(.ok);
+//     _ = response.writeHeader("Content-Type", "text/plain");
+//     _ = response.writeHeader("Transfer-Encoding", "chunked");
+//
+//     // Register callback for handling backpressure
+//     _ = response.onWritable(onStreamingWritable);
+//
+//     // Register callback for connection abort
+//     _ = response.onAborted(onStreamingAborted);
+//
+//     // Start writing data
+//     _ = response.write("Starting stream...\n") catch {};
+// }
+//
+// fn onStreamingWritable(response: *HttpResponse, offset: u64) bool {
+//     // This gets called when socket is ready for more data
+//     std.log.info("Socket writable, wrote {} bytes so far", .{offset});
+//
+//     // Write more data
+//     const success = response.write("More streaming data...\n") catch false;
+//
+//     if (!success) {
+//         // Backpressure detected - callback will be called again when ready
+//         return true; // Continue receiving writable events
+//     }
+//
+//     // Check if we should continue streaming
+//     if (offset < 1024 * 1024) { // Stream 1MB total
+//         return true; // Continue receiving events
+//     } else {
+//         // Finished streaming
+//         response.end("Stream complete!\n") catch {};
+//         return false; // Stop receiving writable events
+//     }
+// }
+//
+// fn onStreamingAborted(response: *HttpResponse) void {
+//     // Handle connection abort - cleanup resources
+//     std.log.warn("Connection aborted at offset {}", .{response.getWriteOffset()});
+//     // Cleanup any resources...
+// }
+
 // Default request handler, useful for debugging and as a fallback
 /// This is the default request handler that will be used if no user-defined handler is set.
 fn defaultRequestHandler(arena_allocator: std.mem.Allocator, request: *const parser.HttpRequest, response: *HttpResponse) void {
@@ -110,6 +159,103 @@ const HttpResponse = struct {
         return HttpResponse{
             .socket = socket,
         };
+    }
+
+    /// Register a callback for backpressure handling (Phase 4)
+    /// The callback will be invoked when the socket becomes writable again after backpressure.
+    ///
+    /// Parameters:
+    ///   - callback: Function called when socket is writable. Parameters:
+    ///     * response: HttpResponse for writing more data
+    ///     * offset: Total bytes written so far
+    ///   - Returns: true to continue receiving writable events, false to stop
+    ///
+    /// Example:
+    ///   response.onWritable(myWritableHandler);
+    pub fn onWritable(self: *HttpResponse, callback: *const fn (*HttpResponse, u64) bool) *HttpResponse {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        http_socket.on_writable = callback;
+        return self;
+    }
+
+    /// Register a callback for connection abort handling (Phase 4)
+    /// The callback will be invoked if the connection is aborted/closed unexpectedly.
+    ///
+    /// Parameters:
+    ///   - callback: Function called when connection is aborted
+    ///     * response: HttpResponse (may be in invalid state due to abort)
+    ///
+    /// Example:
+    ///   response.onAborted(myAbortHandler);
+    pub fn onAborted(self: *HttpResponse, callback: *const fn (*HttpResponse) void) *HttpResponse {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        http_socket.on_aborted = callback;
+        return self;
+    }
+
+    /// Get the current write offset (total bytes written) (Phase 4)
+    pub fn getWriteOffset(self: *HttpResponse) u64 {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        return http_socket.offset;
+    }
+
+    /// Get the amount of data currently buffered due to backpressure (Phase 4)
+    pub fn getBufferedAmount(self: *HttpResponse) u32 {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        return http_socket.getBufferedAmount();
+    }
+
+    /// Check if this response has backpressure (buffered data waiting to be written) (Phase 4)
+    pub fn hasBackpressure(self: *HttpResponse) bool {
+        return self.getBufferedAmount() > 0;
+    }
+
+    /// Clear the onWritable callback (Phase 4)
+    /// Useful when you no longer want to receive writable events
+    pub fn clearOnWritable(self: *HttpResponse) *HttpResponse {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        http_socket.on_writable = null;
+        return self;
+    }
+
+    /// Clear the onAborted callback (Phase 4)
+    /// Useful for cleanup when you no longer need abort notifications
+    pub fn clearOnAborted(self: *HttpResponse) *HttpResponse {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        http_socket.on_aborted = null;
+        return self;
+    }
+
+    /// Clear both onWritable and onAborted callbacks (Phase 4)
+    /// Convenient method to clear all callback registrations at once
+    ///
+    /// Example:
+    ///   response.clearCallbacks(); // Clears both onWritable and onAborted
+    ///   // Equivalent to: response.clearOnWritable().clearOnAborted();
+    pub fn clearCallbacks(self: *HttpResponse) *HttpResponse {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        http_socket.on_writable = null;
+        http_socket.on_aborted = null;
+        return self;
+    }
+
+    /// Check if onWritable callback is set (Phase 4)
+    pub fn hasOnWritable(self: *HttpResponse) bool {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        return http_socket.on_writable != null;
+    }
+
+    /// Check if onAborted callback is set (Phase 4)
+    pub fn hasOnAborted(self: *HttpResponse) bool {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        return http_socket.on_aborted != null;
+    }
+
+    /// Check if this socket is currently waiting for writable events (Phase 4)
+    /// Useful for debugging backpressure issues
+    pub fn isAwaitingWritable(self: *HttpResponse) bool {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        return http_socket.awaiting_writable;
     }
 
     // Cork this socket and execute handler, then uncork
@@ -243,7 +389,7 @@ const HttpResponse = struct {
         }
     }
 
-    /// Attempt to drain the socket buffer (Phase 2)
+    /// Enhanced socket buffer draining with backpressure detection (Phase 3)
     fn drainSocketBuffer(self: *HttpResponse) bool {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
 
@@ -253,22 +399,51 @@ const HttpResponse = struct {
         const result = usockets.us_socket_write(SSL, self.socket, buffer_data.ptr, @intCast(buffer_data.len), 0);
 
         if (result > 0) {
-            // Successfully wrote some data
+            // Successfully wrote some data - partial or complete write
             http_socket.buffer.erase(@intCast(result));
 
+            // Update offset for tracking
+            http_socket.offset += @intCast(result);
+
             if (http_socket.buffer.isEmpty()) {
-                // All data written successfully
+                // All data written successfully - no backpressure
                 return true;
             } else {
-                // Partial write - backpressure detected
-                // TODO: Phase 4 will set up onWritable callback here
+                // PARTIAL WRITE: Socket kernel buffer is full, can't accept more data right now.
+                // This happens under high load when the client isn't reading fast enough.
+                // We need to wait for the socket to become writable again (EPOLLOUT/kqueue EVFILT_WRITE).
+                // The remaining data stays in our buffer until onHttpSocketWritable is called.
+                self.enableWritableEvents();
                 return false;
             }
         } else {
-            // Write would block - backpressure detected
-            // TODO: Phase 4 will set up onWritable callback here
+            // EAGAIN/EWOULDBLOCK: Socket kernel buffer is full, write would block the thread.
+            // This is the non-blocking socket's way of saying "try again later".
+            // Instead of blocking the entire event loop, we register for writable events
+            // and continue when the kernel signals the socket can accept more data.
+            // This allows the server to handle thousands of concurrent connections
+            // without blocking on slow clients.
+            self.enableWritableEvents();
             return false;
         }
+    }
+
+    /// Enable writable events for backpressure recovery (Phase 3 & 4)
+    /// This sets up the socket to receive EPOLLOUT (Linux) or EVFILT_WRITE (macOS/BSD) events
+    /// when the kernel socket buffer has space available again. This is essential for
+    /// non-blocking I/O because it allows us to continue writes without polling or blocking.
+    /// In Phase 4, this also enables user callback invocation when socket becomes writable.
+    fn enableWritableEvents(self: *HttpResponse) void {
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+
+        // Always mark that we need writable events for buffered data drainage
+        http_socket.awaiting_writable = true;
+
+        // Note: The onHttpSocketWritable handler will:
+        // 1. First drain any buffered data from http_socket.buffer
+        // 2. Then call user's onWritable callback if set
+        // 3. Allow user to write more data in the callback
+        // 4. Handle any new backpressure that occurs from user writes
     }
 
     pub fn writeStatus(self: *HttpResponse, status: HttpStatus) *HttpResponse {
@@ -347,8 +522,23 @@ const HttpResponse = struct {
         return true;
     }
 
-    pub fn end(self: *HttpResponse, data: []const u8) !void {
-        if ((self.state & HTTP_RESPONSE_ENDED) != 0) return; // Already ended, ignore
+    /// Non-blocking end operation (Phase 3/5 hybrid)
+    /// Returns: {success, has_responded}
+    pub fn tryEnd(self: *HttpResponse, data: []const u8) !struct { success: bool, has_responded: bool } {
+        return self.internalEnd(data, true);
+    }
+
+    /// Internal end implementation with optional/required mode
+    /// Parameters:
+    ///   - data: Final data to write before ending response
+    ///   - fail_on_backpressure: If true, return failure when backpressure prevents immediate write.
+    ///                           If false, buffer data and report success (blocking behavior).
+    fn internalEnd(self: *HttpResponse, data: []const u8, fail_on_backpressure: bool) !struct { success: bool, has_responded: bool } {
+        if ((self.state & HTTP_RESPONSE_ENDED) != 0) {
+            return .{ .success = true, .has_responded = true };
+        }
+
+        var write_success = true;
 
         if (data.len > 0) {
             if ((self.state & HTTP_BODY_STARTED) == 0) {
@@ -359,21 +549,23 @@ const HttpResponse = struct {
 
                 // Build content-length header and write CRLF to end headers
                 var content_length_buffer: [64]u8 = undefined;
-                const content_length_header = std.fmt.bufPrint(&content_length_buffer, "Content-Length: {d}\r\n\r\n", .{data.len}) catch return;
+                const content_length_header = std.fmt.bufPrint(&content_length_buffer, "Content-Length: {d}\r\n\r\n", .{data.len}) catch {
+                    return .{ .success = false, .has_responded = false };
+                };
 
-                _ = self.writeEfficiently(content_length_header);
-                _ = self.writeEfficiently(data);
+                write_success = self.writeEfficiently(content_length_header);
+                write_success = write_success and self.writeEfficiently(data);
 
                 self.state |= HTTP_HEADERS_WRITTEN | HTTP_BODY_STARTED;
             } else {
                 // Final chunk in chunked encoding
-                _ = try self.write(data);
-                _ = try self.write(""); // Terminating chunk
+                write_success = (try self.write(data)) and write_success;
+                write_success = (try self.write("")) and write_success; // Terminating chunk
             }
         } else {
             if ((self.state & HTTP_CHUNKED_ENCODING) != 0) {
                 // Terminating chunk only
-                _ = self.writeEfficiently("0\r\n\r\n");
+                write_success = self.writeEfficiently("0\r\n\r\n");
             } else if ((self.state & HTTP_BODY_STARTED) == 0) {
                 // Headers only response - ensure we have status line
                 if ((self.state & HTTP_STATUS_WRITTEN) == 0) {
@@ -384,14 +576,21 @@ const HttpResponse = struct {
         }
 
         self.state |= HTTP_RESPONSE_ENDED;
+
+        // Mark the socket as done to prevent further writes
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+        http_socket.markDone();
+
+        if (fail_on_backpressure and !write_success) {
+            return .{ .success = false, .has_responded = true };
+        } else {
+            return .{ .success = true, .has_responded = true };
+        }
     }
 
-    // TODO: Implement tryEnd for backpressure handling
-    // pub fn tryEnd(self: *HttpResponse, data: []const u8) !bool {
-    //     // Should check if socket write buffer has space
-    //     // Return false if would block, queue data for later
-    //     return false;
-    // }
+    pub fn end(self: *HttpResponse, data: []const u8) !void {
+        _ = try self.internalEnd(data, false);
+    }
 };
 
 // HTTP socket extension data
@@ -405,6 +604,9 @@ const HttpSocket = struct {
     // Callback functions for backpressure handling (Phase 4)
     on_writable: ?*const fn (*HttpResponse, u64) bool = null,
     on_aborted: ?*const fn (*HttpResponse) void = null,
+
+    // Backpressure state tracking (Phase 3)
+    awaiting_writable: bool = false,
 
     // Metrics for timeout and performance tracking
     received_bytes_per_timeout: u32 = 0,
@@ -428,6 +630,7 @@ const HttpSocket = struct {
     pub fn markDone(self: *HttpSocket) void {
         self.on_aborted = null;
         self.on_writable = null;
+        self.awaiting_writable = false;
         // Clear any pending data
         self.buffer.clear();
         self.offset = 0;
@@ -452,14 +655,66 @@ fn onPost(loop: ?*usockets.us_loop_t) callconv(.C) void {
     _ = loop;
 }
 
-// Socket event handlers
+// Enhanced socket writable handler for backpressure recovery (Phase 3 & 4)
+// This function is called by the event loop when a socket becomes writable again
+// after previously returning EAGAIN/EWOULDBLOCK or a partial write.
 fn onHttpSocketWritable(socket: ?*usockets.us_socket_t) callconv(.C) ?*usockets.us_socket_t {
     const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, socket)));
-    _ = http_socket; // TODO: Use for queued writes in backpressure handling
 
-    // TODO: Implement backpressure handling - should continue writing queued data
-    // TODO: This callback is triggered when socket is ready for more data after write() returned false
-    // For now, this is just a placeholder
+    // Only handle if we're actually waiting for writable events
+    if (!http_socket.awaiting_writable) {
+        return socket;
+    }
+
+    // Clear the awaiting flag
+    http_socket.awaiting_writable = false;
+
+    // Try to drain any buffered data first
+    if (!http_socket.buffer.isEmpty()) {
+        const buffer_data = http_socket.buffer.data();
+        const result = usockets.us_socket_write(SSL, socket, buffer_data.ptr, @intCast(buffer_data.len), 0);
+
+        if (result > 0) {
+            // Successfully wrote some data - socket can accept data again
+            http_socket.buffer.erase(@intCast(result));
+            http_socket.offset += @intCast(result);
+
+            // If there's still data buffered, we need to wait for writable again
+            // This handles cases where we can only write part of the buffer
+            if (!http_socket.buffer.isEmpty()) {
+                http_socket.awaiting_writable = true;
+                return socket; // Don't call user callback yet - still draining
+            }
+        } else {
+            // Still getting EAGAIN/EWOULDBLOCK - socket not ready yet
+            // This can happen under extreme load - just wait for the next writable event
+            http_socket.awaiting_writable = true;
+            return socket; // Don't call user callback - socket still not ready
+        }
+    }
+
+    // At this point, all buffered data has been written (or there was none)
+    // Call user's onWritable callback to let them write more data (Phase 4)
+    if (http_socket.on_writable) |callback| {
+        var response = HttpResponse.create(socket.?);
+
+        // Call the user callback with current offset
+        const should_continue = callback(&response, http_socket.offset);
+
+        // If callback returns false, user wants to stop receiving writable events
+        if (!should_continue) {
+            http_socket.on_writable = null;
+        } else {
+            // User wants to continue - check if they wrote data that caused backpressure
+            if (!http_socket.buffer.isEmpty() or http_socket.awaiting_writable) {
+                // New data was buffered or backpressure detected - will get called again
+                // when socket becomes writable
+            } else {
+                // No new data written - user might want to be called again later
+                // Keep the callback registered for future writable events
+            }
+        }
+    }
 
     return socket;
 }
@@ -468,8 +723,16 @@ fn onHttpSocketClose(socket: ?*usockets.us_socket_t, code: i32, reason: ?*anyopa
     _ = code;
     _ = reason;
 
-    // Clean up HttpSocket BackPressure system
+    // Get HttpSocket and invoke onAborted callback if set (Phase 4)
     const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, socket)));
+
+    // Call user's onAborted callback if connection was aborted unexpectedly
+    if (http_socket.on_aborted) |callback| {
+        var response = HttpResponse.create(socket.?);
+        callback(&response);
+    }
+
+    // Clean up HttpSocket BackPressure system
     http_socket.markDone();
     http_socket.deinit();
 
