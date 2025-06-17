@@ -21,7 +21,8 @@ const SendBufferResult = struct {
     attribute: SendBufferAttribute,
 };
 
-// HttpResponse state flags
+// Exploration: what if I just used enums for the state flags? does it still encapsulate the pattern? any performance difference?
+// HttpResponse state flags.
 const HTTP_STATUS_WRITTEN: u8 = 1 << 0;
 const HTTP_HEADERS_WRITTEN: u8 = 1 << 1;
 const HTTP_BODY_STARTED: u8 = 1 << 2;
