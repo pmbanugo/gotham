@@ -21,14 +21,15 @@ const SendBufferResult = struct {
     attribute: SendBufferAttribute,
 };
 
-// Exploration: what if I just used enums for the state flags? does it still encapsulate the pattern? any performance difference?
-// HttpResponse state flags.
+// HttpResponse state flags. Later, it could be split into an enum, and move HTTP_CONNECTION_CLOSE as flag/argument that'll be passed to the end method (or where it is needed).
 const HTTP_STATUS_WRITTEN: u8 = 1 << 0;
 const HTTP_HEADERS_WRITTEN: u8 = 1 << 1;
 const HTTP_BODY_STARTED: u8 = 1 << 2;
 const HTTP_RESPONSE_ENDED: u8 = 1 << 3;
 const HTTP_CONNECTION_CLOSE: u8 = 1 << 4;
 const HTTP_CHUNKED_ENCODING: u8 = 1 << 5;
+
+pub const EndResult = struct { success: bool, has_responded: bool };
 
 pub const HttpResponse = struct {
     socket: *usockets.us_socket_t,
@@ -118,7 +119,7 @@ pub const HttpResponse = struct {
         return self;
     }
 
-    /// Check if onWritable callback is set (Phase 4)
+    /// Check if onWritable callback is set
     pub fn hasOnWritable(self: *HttpResponse) bool {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
         return http_socket.on_writable != null;
@@ -292,7 +293,7 @@ pub const HttpResponse = struct {
                 // This happens under high load when the client isn't reading fast enough.
                 // We need to wait for the socket to become writable again (EPOLLOUT/kqueue EVFILT_WRITE).
                 // The remaining data stays in our buffer until onHttpSocketWritable is called.
-                self.enableWritableEvents();
+                http_socket.awaiting_writable = self.hasOnWritable();
                 return false;
             }
         } else {
@@ -302,27 +303,15 @@ pub const HttpResponse = struct {
             // and continue when the kernel signals the socket can accept more data.
             // This allows the server to handle thousands of concurrent connections
             // without blocking on slow clients.
-            self.enableWritableEvents();
+            http_socket.awaiting_writable = self.hasOnWritable();
+            // Note: The onHttpSocketWritable handler will:
+            // 1. First drain any buffered data from http_socket.buffer
+            // 2. Then call user's onWritable callback if set
+            // 3. Allow user to write more data in the callback
+            // 4. Handle any new backpressure that occurs from user writes
+
             return false;
         }
-    }
-
-    /// Enable writable events for backpressure recovery (Phase 3 & 4)
-    /// This sets up the socket to receive EPOLLOUT (Linux) or EVFILT_WRITE (macOS/BSD) events
-    /// when the kernel socket buffer has space available again. This is essential for
-    /// non-blocking I/O because it allows us to continue writes without polling or blocking.
-    /// In Phase 4, this also enables user callback invocation when socket becomes writable.
-    fn enableWritableEvents(self: *HttpResponse) void {
-        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
-
-        // Always mark that we need writable events for buffered data drainage
-        http_socket.awaiting_writable = true;
-
-        // Note: The onHttpSocketWritable handler will:
-        // 1. First drain any buffered data from http_socket.buffer
-        // 2. Then call user's onWritable callback if set
-        // 3. Allow user to write more data in the callback
-        // 4. Handle any new backpressure that occurs from user writes
     }
 
     pub fn writeStatus(self: *HttpResponse, status: HttpStatus) *HttpResponse {
@@ -385,34 +374,36 @@ pub const HttpResponse = struct {
         if ((self.state & HTTP_CHUNKED_ENCODING) != 0 and data.len > 0) {
             // Build chunk header
             var chunk_header: [32]u8 = undefined;
-            const chunk_size_str = std.fmt.bufPrint(&chunk_header, "{X}\r\n", .{data.len}) catch return false;
+            const chunk_size = std.fmt.bufPrint(&chunk_header, "{X}\r\n", .{data.len}) catch return false;
 
             // Write chunk header
-            _ = self.writeEfficiently(chunk_size_str);
-
+            if (!self.writeEfficiently(chunk_size)) return false;
             // Write chunk data
-            _ = self.writeEfficiently(data);
-
+            if (!self.writeEfficiently(data)) return false;
             // Write chunk trailer
-            _ = self.writeEfficiently("\r\n");
+            if (!self.writeEfficiently("\r\n")) return false;
         }
 
-        // For now, always return true (no backpressure handling yet)
         return true;
     }
 
-    /// Non-blocking end operation (Phase 3/5 hybrid)
+    /// Tries to end the response by streaming appropriately sized chunks of body. Use in conjunction with onWritable.
     /// Returns: {success, has_responded}
-    pub fn tryEnd(self: *HttpResponse, data: []const u8) !struct { success: bool, has_responded: bool } {
-        return self.internalEnd(data, true);
+    /// - success: true if write completed without backpressure
+    /// - has_responded: true if response is complete but with partial data written, and backpressure detected.
+    ///
+    /// Parameters:
+    ///   - data: Data to write
+    ///   - total_size: Total expected size of the response. Server can optimize based on knowing total size
+    pub fn tryEnd(self: *HttpResponse, data: []const u8, total_size: u64) !EndResult {
+        return self.internalEnd(data, total_size);
     }
 
-    /// Internal end implementation with optional/required mode
+    /// Internal end implementation with optional/required mode for writing data.
     /// Parameters:
     ///   - data: Final data to write before ending response
-    ///   - fail_on_backpressure: If true, return failure when backpressure prevents immediate write.
-    ///                           If false, buffer data and report success (blocking behavior).
-    fn internalEnd(self: *HttpResponse, data: []const u8, fail_on_backpressure: bool) !struct { success: bool, has_responded: bool } {
+    ///   - total_size: Total expected size of the response
+    fn internalEnd(self: *HttpResponse, data: []const u8, total_size: u64) !EndResult {
         if ((self.state & HTTP_RESPONSE_ENDED) != 0) {
             return .{ .success = true, .has_responded = true };
         }
@@ -428,18 +419,24 @@ pub const HttpResponse = struct {
 
                 // Build content-length header and write CRLF to end headers
                 var content_length_buffer: [64]u8 = undefined;
-                const content_length_header = std.fmt.bufPrint(&content_length_buffer, "Content-Length: {d}\r\n\r\n", .{data.len}) catch {
+                const content_length_header = std.fmt.bufPrint(&content_length_buffer, "Content-Length: {d}\r\n\r\n", .{total_size}) catch {
                     return .{ .success = false, .has_responded = false };
                 };
 
                 write_success = self.writeEfficiently(content_length_header);
-                write_success = write_success and self.writeEfficiently(data);
+                if (write_success) {
+                    write_success = self.writeEfficiently(data);
+                }
 
-                self.state |= HTTP_HEADERS_WRITTEN | HTTP_BODY_STARTED;
+                if (write_success) {
+                    self.state |= HTTP_HEADERS_WRITTEN | HTTP_BODY_STARTED;
+                }
             } else {
-                // Final chunk in chunked encoding
-                write_success = (try self.write(data)) and write_success;
-                write_success = (try self.write("")) and write_success; // Terminating chunk
+                // Chunked encoding path - final chunk
+                write_success = try self.write(data);
+                if (write_success) {
+                    write_success = try self.write(""); // Terminating chunk
+                }
             }
         } else {
             if ((self.state & HTTP_CHUNKED_ENCODING) != 0) {
@@ -454,21 +451,21 @@ pub const HttpResponse = struct {
             }
         }
 
-        self.state |= HTTP_RESPONSE_ENDED;
+        // Mark response as ended if write was successful
+        if (write_success) {
+            self.state |= HTTP_RESPONSE_ENDED;
 
-        // Mark the socket as done to prevent further writes
-        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
-        http_socket.markDone();
-
-        if (fail_on_backpressure and !write_success) {
-            return .{ .success = false, .has_responded = true };
-        } else {
-            return .{ .success = true, .has_responded = true };
+            // Mark the socket as done to prevent further writes
+            const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
+            http_socket.markDone();
         }
+
+        return .{ .success = write_success, .has_responded = write_success };
     }
 
+    /// Writes data and ends the response
     pub fn end(self: *HttpResponse, data: []const u8) !void {
-        _ = try self.internalEnd(data, false);
+        _ = try self.internalEnd(data, data.len);
     }
 };
 
