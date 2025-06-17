@@ -5,7 +5,7 @@ const std = @import("std");
 /// This imports the separate module containing `root.zig`. Take a look in `build.zig` for details.
 const lib = @import("gotham_lib");
 const usockets = @import("c_import.zig").c;
-const parser = @import("parser.zig");
+const parser = @import("request_parser.zig");
 const backpressure = @import("backpressure.zig");
 const HttpStatus = @import("http_types.zig").HttpStatus;
 
