@@ -484,17 +484,17 @@ pub const HttpResponse = struct {
 
 // HTTP socket extension data
 pub const HttpSocket = struct {
-    // Backpressure state tracking
-    awaiting_writable: bool = false,
-    connection: ConnectionAction = .KeepAlive, // Default to keep-alive for HTTP/1.1
+    offset: u64 = 0, // Outgoing offset for write tracking
+
+    // Callback functions for backpressure handling
+    on_writable: ?*const fn (*HttpResponse, u64) bool = null,
+    on_aborted: ?*const fn (*HttpResponse) void = null,
 
     // Advanced backpressure system (Phase 1 enhancement)
     buffer: backpressure.BackPressure,
-    offset: u64 = 0, // Outgoing offset for write tracking
 
-    // Callback functions for backpressure handling (Phase 4)
-    on_writable: ?*const fn (*HttpResponse, u64) bool = null,
-    on_aborted: ?*const fn (*HttpResponse) void = null,
+    awaiting_writable: bool = false,
+    connection: ConnectionAction = .KeepAlive, // Default to keep-alive for HTTP/1.1
 
     pub fn init(allocator: std.mem.Allocator) HttpSocket {
         return HttpSocket{

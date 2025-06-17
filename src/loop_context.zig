@@ -7,9 +7,10 @@ const CORK_BUFFER_SIZE = constants.CORK_BUFFER_SIZE;
 
 // Loop data for corking (I need to figure out a better name for this)
 pub const LoopData = struct {
-    cork_buffer: [CORK_BUFFER_SIZE]u8 = undefined,
-    cork_offset: u16 = 0,
     corked_socket: ?*usockets.us_socket_t = null,
+    cork_buffer: [CORK_BUFFER_SIZE]u8 = undefined,
+
+    cork_offset: u16 = 0,
 
     pub fn getCorkBuffer(self: *LoopData, bytes: u16) ?[]u8 {
         if (self.cork_offset + bytes <= CORK_BUFFER_SIZE) {

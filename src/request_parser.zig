@@ -17,10 +17,13 @@ pub const HttpRequest = struct {
     method: []const u8,
     path: []const u8,
     body_chunk: []const u8,
+    headers: []Header, // Slice pointing into _embedded_header_storage
+
+    // Large array - natural alignment after slices
+    _embedded_header_storage: [MAX_HEADERS]Header, // Fixed Array to hold parsed headers. This way we don't have to allocate memory dynamically.... but.... is there a better alternative that avoids heap allocation?
+
     minor_version: c_int,
     connection: ConnectionAction = .KeepAlive,
-    _embedded_header_storage: [MAX_HEADERS]Header, // Fixed Array to hold parsed headers. This way we don't have to allocate memory dynamically.... but.... is there a better alternative that avoids heap allocation?
-    headers: []Header, // Slice pointing into _embedded_header_storage
 
     /// Function to get the value of the first header with the given name.
     /// Performs a case-insensitive comparison for the header name.
