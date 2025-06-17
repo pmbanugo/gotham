@@ -2,7 +2,9 @@ const std = @import("std");
 const usockets = @import("c_import.zig").c;
 const parser = @import("request_parser.zig");
 const backpressure = @import("backpressure.zig");
-const HttpStatus = @import("http_types.zig").HttpStatus;
+const http_types = @import("http_types.zig");
+const HttpStatus = http_types.HttpStatus;
+const ConnectionAction = http_types.ConnectionAction;
 const constants = @import("constants.zig");
 const loop_context = @import("loop_context.zig");
 
@@ -458,6 +460,17 @@ pub const HttpResponse = struct {
             // Mark the socket as done to prevent further writes
             const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
             http_socket.markDone();
+
+            switch (http_socket.connection) {
+                .KeepAlive => {
+                    // Don't close, but reset timeout for next request
+                    _ = usockets.us_socket_timeout(SSL, self.socket, 30);
+                },
+                .Close => {
+                    // Explicitly close the connection if keep-alive is false
+                    _ = usockets.us_socket_close(SSL, self.socket, 0, null);
+                },
+            }
         }
 
         return .{ .success = write_success, .has_responded = write_success };
@@ -471,6 +484,10 @@ pub const HttpResponse = struct {
 
 // HTTP socket extension data
 pub const HttpSocket = struct {
+    // Backpressure state tracking
+    awaiting_writable: bool = false,
+    connection: ConnectionAction = .KeepAlive, // Default to keep-alive for HTTP/1.1
+
     // Advanced backpressure system (Phase 1 enhancement)
     buffer: backpressure.BackPressure,
     offset: u64 = 0, // Outgoing offset for write tracking
@@ -478,12 +495,6 @@ pub const HttpSocket = struct {
     // Callback functions for backpressure handling (Phase 4)
     on_writable: ?*const fn (*HttpResponse, u64) bool = null,
     on_aborted: ?*const fn (*HttpResponse) void = null,
-
-    // Backpressure state tracking (Phase 3)
-    awaiting_writable: bool = false,
-
-    // Metrics for timeout and performance tracking
-    received_bytes_per_timeout: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator) HttpSocket {
         return HttpSocket{

@@ -154,14 +154,16 @@ pub fn onHttpSocketWritable(socket: ?*usockets.us_socket_t) callconv(.C) ?*usock
         if (!should_continue) {
             http_socket.on_writable = null;
         } else {
+            // TODO: see comments below. decide next steps or if complete
+
             // User wants to continue - check if they wrote data that caused backpressure
-            if (!http_socket.buffer.isEmpty() or http_socket.awaiting_writable) {
-                // New data was buffered or backpressure detected - will get called again
-                // when socket becomes writable
-            } else {
-                // No new data written - user might want to be called again later
-                // Keep the callback registered for future writable events
-            }
+            // if (!http_socket.buffer.isEmpty() or http_socket.awaiting_writable) {
+            //     // New data was buffered or backpressure detected - will get called again
+            //     // when socket becomes writable
+            // } else {
+            //     // No new data written - user might want to be called again later
+            //     // Keep the callback registered for future writable events
+            // }
         }
     }
 
@@ -221,6 +223,11 @@ pub fn onHttpSocketData(socket: ?*usockets.us_socket_t, data_ptr: [*c]u8, length
 
     if (parse_result) |consumed_bytes| {
         _ = consumed_bytes; // consumed_bytes might be used later for body processing
+
+        // Set keep-alive based on parsed request
+        const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, socket)));
+        http_socket.connection = http_request.connection;
+
         // Successfully parsed the request
         loop_data.cork(response.socket);
         userRequestHandler(arena_allocator, &http_request, &response); // Call the user-defined handler
@@ -262,7 +269,7 @@ pub fn onHttpSocketData(socket: ?*usockets.us_socket_t, data_ptr: [*c]u8, length
     }
 
     // Reset idle timer (30 seconds)
-    usockets.us_socket_timeout(SSL, socket, 30);
+    // usockets.us_socket_timeout(SSL, socket, 30);// Not needed because I check for keep-alive in internalEnd(). Whereby I set a keep-alive timeout or close the connection.
 
     return socket;
 }

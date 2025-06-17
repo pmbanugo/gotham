@@ -1,6 +1,7 @@
 const c = @import("c_import.zig").c;
 
 const std = @import("std");
+const ConnectionAction = @import("http_types.zig").ConnectionAction;
 
 /// Represents a single HTTP header.
 /// The name and value slices point directly into the original request buffer.
@@ -17,6 +18,7 @@ pub const HttpRequest = struct {
     path: []const u8,
     body_chunk: []const u8,
     minor_version: c_int,
+    connection: ConnectionAction = .KeepAlive,
     _embedded_header_storage: [MAX_HEADERS]Header, // Fixed Array to hold parsed headers. This way we don't have to allocate memory dynamically.... but.... is there a better alternative that avoids heap allocation?
     headers: []Header, // Slice pointing into _embedded_header_storage
 
@@ -108,6 +110,12 @@ pub fn parseRequest(
     }
     // Set the headers slice to point to the populated part of the embedded storage
     http_request.headers = http_request._embedded_header_storage[0..num_headers];
+
+    if (http_request.getHeader("Connection")) |conn_header| {
+        if (std.ascii.eqlIgnoreCase(conn_header, "close")) {
+            http_request.connection = .Close;
+        }
+    }
 
     return consumed_by_headers;
 }

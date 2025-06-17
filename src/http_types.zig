@@ -1,3 +1,9 @@
+/// Enum to represent the desired connection behavior after a request completes.
+pub const ConnectionAction = enum {
+    KeepAlive,
+    Close,
+};
+
 // HTTP Status enum optimized for HTTP/1.1+ (no reason phrases)
 pub const HttpStatus = enum(u8) {
     // 1xx Informational
