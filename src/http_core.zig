@@ -510,8 +510,3 @@ pub const HttpSocket = struct {
         self.offset = 0;
     }
 };
-
-// HTTP context extension data
-pub const HttpContext = struct {
-    backing_allocator: std.mem.Allocator,
-};

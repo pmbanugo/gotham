@@ -10,10 +10,14 @@ const constants = @import("constants.zig");
 const log = std.log.scoped(.gotham);
 const HttpResponse = http_core.HttpResponse;
 const HttpSocket = http_core.HttpSocket;
-const HttpContext = http_core.HttpContext;
 
 const SSL = constants.SSL;
 const CORK_BUFFER_SIZE: u16 = constants.CORK_BUFFER_SIZE;
+
+// HTTP context extension data
+pub const HttpContext = struct {
+    backing_allocator: std.mem.Allocator,
+};
 
 // Event loop callbacks (empty implementations for now)
 pub fn onWakeup(loop: ?*usockets.us_loop_t) callconv(.C) void {

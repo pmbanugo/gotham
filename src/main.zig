@@ -22,7 +22,7 @@ const onPre = usockets_callbacks.onPre;
 const onPost = usockets_callbacks.onPost;
 
 const HttpSocket = http_core.HttpSocket;
-const HttpContext = http_core.HttpContext;
+const HttpContext = usockets_callbacks.HttpContext;
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
