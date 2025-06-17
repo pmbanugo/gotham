@@ -595,8 +595,6 @@ const HttpResponse = struct {
 
 // HTTP socket extension data
 const HttpSocket = struct {
-    response: ?*HttpResponse = null, // TODO: Use for queued writes in backpressure handling
-
     // Advanced backpressure system (Phase 1 enhancement)
     buffer: backpressure.BackPressure,
     offset: u64 = 0, // Outgoing offset for write tracking
