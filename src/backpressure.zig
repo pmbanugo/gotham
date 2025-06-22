@@ -1,42 +1,26 @@
 const std = @import("std");
 
-/// Backpressure buffer with lazy deallocation optimization.
-/// Based on uWebSockets BackPressure implementation patterns.
 pub const BackPressure = struct {
     buffer: std.ArrayList(u8),
     pending_removal: u32 = 0,
 
-    const Self = @This();
-
-    pub fn init(allocator: std.mem.Allocator) Self {
-        return Self{
+    pub fn init(allocator: std.mem.Allocator) BackPressure {
+        return BackPressure{
             .buffer = std.ArrayList(u8).init(allocator),
         };
     }
 
-    /// Initialize by moving from another BackPressure (similar to uWebSockets move constructor)
-    pub fn initMove(other: *Self) Self {
-        const result = Self{
-            .buffer = other.buffer,
-            .pending_removal = other.pending_removal,
-        };
-        // Reset the moved-from object
-        other.* = Self.init(other.buffer.allocator);
-        return result;
-    }
-
-    pub fn deinit(self: *Self) void {
+    pub fn deinit(self: *BackPressure) void {
         self.buffer.deinit();
     }
 
-    /// Append data to the buffer
-    pub fn append(self: *Self, input_data: []const u8) !void {
+    pub fn append(self: *BackPressure, input_data: []const u8) !void {
         try self.buffer.appendSlice(input_data);
     }
 
-    /// Erase bytes from the beginning with lazy deallocation optimization.
-    /// Following uWebSockets pattern: only compact when >1/32th needs removal
-    pub fn erase(self: *Self, erase_length: u32) void {
+    // Erase bytes from the beginning with lazy deallocation optimization.
+    /// Always erase a minimum of 1/32th the current backpressure
+    pub fn erase(self: *BackPressure, erase_length: u32) void {
         self.pending_removal += erase_length;
 
         // Always erase a minimum of 1/32th the current backpressure
@@ -54,55 +38,52 @@ pub const BackPressure = struct {
         }
     }
 
-    /// Get effective length (total length - pending removal)
-    pub fn length(self: *const Self) usize {
+    /// Get effective length (buffer length - pending removal)
+    pub fn length(self: *const BackPressure) usize {
         return self.buffer.items.len - self.pending_removal;
     }
 
-    /// Get pointer to effective data (after pending removal offset). See mutable version below (dataMut)
-    pub fn data(self: *const Self) []const u8 {
+    /// Get total buffer length including pending removal (useful for debugging/metrics)
+    pub fn totalLength(self: *const BackPressure) usize {
+        return self.buffer.items.len;
+    }
+
+    /// Get pointer to effective data (after pending removal offset). See mutable - dataMut
+    pub fn data(self: *const BackPressure) []const u8 {
         return self.buffer.items[self.pending_removal..];
     }
 
     /// Get mutable pointer to effective data
-    pub fn dataMut(self: *Self) []u8 {
+    pub fn dataMut(self: *BackPressure) []u8 {
         return self.buffer.items[self.pending_removal..];
     }
 
     /// Clear the entire buffer and reset state
-    pub fn clear(self: *Self) void {
+    pub fn clear(self: *BackPressure) void {
         self.pending_removal = 0;
-        self.buffer.clearRetainingCapacity(); // TODO: I think clearRetainingCapacity() is sufficient here. Therefore, the shrink() call below is not would not be needed.
-
-        // Force deallocate like uWebSockets buffer.shrink_to_fit().
-        self.buffer.shrinkAndFree(0); // Maybe shrinkRetainingCapacity() instead?
+        self.buffer.clearAndFree();
     }
 
     /// Reserve space for future writes (accounting for pending removal)
-    pub fn reserve(self: *Self, additional_length: usize) !void {
-        // const needed_capacity = self.pending_removal + self.length() + additional_length;
-        const needed_capacity = self.pending_removal + additional_length;
-        try self.buffer.ensureTotalCapacity(needed_capacity);
+    /// Use length() to determine current effective data size if needed.
+    /// Example: reserve(length() + 512) to ensure space for 512 additional bytes.
+    pub fn reserve(self: *BackPressure, effective_length: usize) !void {
+        try self.buffer.ensureTotalCapacity(self.pending_removal + effective_length);
     }
 
     /// Resize buffer to exact size (accounting for pending removal)
-    pub fn resize(self: *Self, new_length: usize) !void {
+    pub fn resize(self: *BackPressure, new_length: usize) !void {
         const total_length = self.pending_removal + new_length;
         try self.buffer.resize(total_length);
     }
 
-    /// Get total buffer length including pending removal (for debugging/metrics)
-    pub fn totalLength(self: *const Self) usize {
-        return self.buffer.items.len;
-    }
-
     /// Check if buffer is effectively empty
-    pub fn isEmpty(self: *const Self) bool {
+    pub fn isEmpty(self: *const BackPressure) bool {
         return self.length() == 0;
     }
 
-    /// Get current memory usage in bytes
-    pub fn memoryUsage(self: *const Self) usize {
+    /// Get current allocated/reserved memory size.
+    pub fn memoryUsage(self: *const BackPressure) usize {
         return self.buffer.capacity;
     }
 };
@@ -151,24 +132,6 @@ test "BackPressure lazy deallocation" {
     try std.testing.expect(bp.totalLength() == 989); // Buffer compacted
 }
 
-test "BackPressure move constructor" {
-    const allocator = std.testing.allocator;
-
-    var bp1 = BackPressure.init(allocator);
-    defer bp1.deinit();
-
-    try bp1.append("test data");
-    try std.testing.expect(bp1.length() == 9);
-
-    var bp2 = BackPressure.initMove(&bp1);
-    defer bp2.deinit();
-
-    // bp2 should have the data, bp1 should be reset
-    try std.testing.expect(bp2.length() == 9);
-    try std.testing.expectEqualSlices(u8, "test data", bp2.data());
-    try std.testing.expect(bp1.length() == 0);
-}
-
 test "BackPressure clear and memory management" {
     const allocator = std.testing.allocator;
 
@@ -187,4 +150,31 @@ test "BackPressure clear and memory management" {
     try std.testing.expect(bp.length() == 0);
     try std.testing.expect(bp.pending_removal == 0);
     try std.testing.expect(bp.isEmpty());
+}
+
+test "BackPressure reserve capacity" {
+    const allocator = std.testing.allocator;
+
+    var bp = BackPressure.init(allocator);
+    defer bp.deinit();
+
+    try bp.reserve(100);
+    try std.testing.expect(bp.memoryUsage() >= 100);
+
+    // Add some data and set up pending removal
+    try bp.append("hello world");
+    bp.erase(6); // Remove "hello ", leaving "world"
+
+    const effective_len = bp.length(); // Should be 5 ("world")
+    try std.testing.expect(effective_len == 5);
+
+    // Reserve space for effective length + additional bytes
+    // This should account for pending_removal (6) + effective data (5) + new space (50)
+    try bp.reserve(effective_len + 50);
+    try std.testing.expect(bp.memoryUsage() >= 6 + 5 + 50); // pending_removal + effective_len + requested_additional
+
+    // Verify we can actually append the reserved amount
+    const large_append = "x" ** 50;
+    try bp.append(large_append);
+    try std.testing.expect(bp.length() == 55); // 5 + 50
 }
