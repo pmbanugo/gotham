@@ -11,7 +11,7 @@ const loop_context = @import("loop_context.zig");
 const SSL = constants.SSL;
 const CORK_BUFFER_SIZE = constants.CORK_BUFFER_SIZE;
 
-// Multi-tier write system types (Phase 2)
+// Multi-tier write system types
 const SendBufferAttribute = enum {
     needs_nothing, // Cork buffer success - no further action needed
     needs_uncork, // Cork buffer used - needs flush
@@ -43,7 +43,7 @@ pub const HttpResponse = struct {
         };
     }
 
-    /// Register a callback for backpressure handling (Phase 4)
+    /// Register a callback for backpressure handling
     /// The callback will be invoked when the socket becomes writable again after backpressure.
     ///
     /// Parameters:
@@ -60,7 +60,7 @@ pub const HttpResponse = struct {
         return self;
     }
 
-    /// Register a callback for connection abort handling (Phase 4)
+    /// Register a callback for connection abort handling
     /// The callback will be invoked if the connection is aborted/closed unexpectedly.
     ///
     /// Parameters:
@@ -75,24 +75,24 @@ pub const HttpResponse = struct {
         return self;
     }
 
-    /// Get the current write offset (total bytes written) (Phase 4)
+    /// Get the current write offset (total bytes written)
     pub fn getWriteOffset(self: *HttpResponse) u64 {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
         return http_socket.offset;
     }
 
-    /// Get the amount of data currently buffered due to backpressure (Phase 4)
+    /// Get the amount of data currently buffered due to backpressure
     pub fn getBufferedAmount(self: *HttpResponse) u32 {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
         return http_socket.getBufferedAmount();
     }
 
-    /// Check if this response has backpressure (buffered data waiting to be written) (Phase 4)
+    /// Check if this response has backpressure (buffered data waiting to be written)
     pub fn hasBackpressure(self: *HttpResponse) bool {
         return self.getBufferedAmount() > 0;
     }
 
-    /// Clear the onWritable callback (Phase 4)
+    /// Clear the onWritable callback
     /// Useful when you no longer want to receive writable events
     pub fn clearOnWritable(self: *HttpResponse) *HttpResponse {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
@@ -100,7 +100,7 @@ pub const HttpResponse = struct {
         return self;
     }
 
-    /// Clear the onAborted callback (Phase 4)
+    /// Clear the onAborted callback
     /// Useful for cleanup when you no longer need abort notifications
     pub fn clearOnAborted(self: *HttpResponse) *HttpResponse {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
@@ -108,7 +108,7 @@ pub const HttpResponse = struct {
         return self;
     }
 
-    /// Clear both onWritable and onAborted callbacks (Phase 4)
+    /// Clear both onWritable and onAborted callbacks
     /// Convenient method to clear all callback registrations at once
     ///
     /// Example:
@@ -127,13 +127,13 @@ pub const HttpResponse = struct {
         return http_socket.on_writable != null;
     }
 
-    /// Check if onAborted callback is set (Phase 4)
+    /// Check if onAborted callback is set
     pub fn hasOnAborted(self: *HttpResponse) bool {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
         return http_socket.on_aborted != null;
     }
 
-    /// Check if this socket is currently waiting for writable events (Phase 4)
+    /// Check if this socket is currently waiting for writable events
     /// Useful for debugging backpressure issues
     pub fn isAwaitingWritable(self: *HttpResponse) bool {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
@@ -151,7 +151,7 @@ pub const HttpResponse = struct {
         loop_data.uncork(self.socket);
     }
 
-    /// Get optimal send buffer strategy following uWebSockets pattern (Phase 2)
+    /// Get optimal send buffer strategy following uWebSockets pattern
     /// Returns buffer and strategy for writing data efficiently
     fn getSendBuffer(self: *HttpResponse, size: usize) !SendBufferResult {
         const socket_context = usockets.us_socket_context(SSL, self.socket);
@@ -240,7 +240,7 @@ pub const HttpResponse = struct {
         loop_data.corked_socket = self.socket;
     }
 
-    // Enhanced multi-tier write system (Phase 2)
+    // Enhanced multi-tier write system
     fn writeEfficiently(self: *HttpResponse, data: []const u8) bool {
         if (data.len == 0) return true;
 
@@ -271,7 +271,7 @@ pub const HttpResponse = struct {
         }
     }
 
-    /// Enhanced socket buffer draining with backpressure detection (Phase 3)
+    /// Enhanced socket buffer draining with backpressure detection
     fn drainSocketBuffer(self: *HttpResponse) bool {
         const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, self.socket)));
 
@@ -490,7 +490,7 @@ pub const HttpSocket = struct {
     on_writable: ?*const fn (*HttpResponse, u64) bool = null,
     on_aborted: ?*const fn (*HttpResponse) void = null,
 
-    // Advanced backpressure system (Phase 1 enhancement)
+    // Advanced backpressure system
     buffer: backpressure.BackPressure,
 
     awaiting_writable: bool = false,

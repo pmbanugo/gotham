@@ -37,8 +37,6 @@ pub fn onPost(loop: ?*usockets.us_loop_t) callconv(.C) void {
 /// The `arena_allocator` is an ArenaAllocator tied to the lifecycle of this specific request.
 /// Memory allocated with it will be automatically freed after the handler returns.
 pub const HttpRequestHandler = *const fn (arena_allocator: std.mem.Allocator, request: *const parser.HttpRequest, response: *HttpResponse) void;
-
-// Example usage of Phase 4 onWritable callback system:
 //
 // fn streamingHandler(arena_allocator: std.mem.Allocator, request: *const parser.HttpRequest, response: *HttpResponse) void {
 //     _ = arena_allocator;
@@ -104,7 +102,7 @@ fn defaultRequestHandler(arena_allocator: std.mem.Allocator, request: *const par
 // Global variable to hold the user-provided request handler
 var userRequestHandler: HttpRequestHandler = defaultRequestHandler;
 
-// Enhanced socket writable handler for backpressure recovery (Phase 3 & 4)
+// Enhanced socket writable handler for backpressure recovery
 // This function is called by the event loop when a socket becomes writable again
 // after previously returning EAGAIN/EWOULDBLOCK or a partial write.
 pub fn onHttpSocketWritable(socket: ?*usockets.us_socket_t) callconv(.C) ?*usockets.us_socket_t {
@@ -143,7 +141,7 @@ pub fn onHttpSocketWritable(socket: ?*usockets.us_socket_t) callconv(.C) ?*usock
     }
 
     // At this point, all buffered data has been written (or there was none)
-    // Call user's onWritable callback to let them write more data (Phase 4)
+    // Call user's onWritable callback to let them write more data
     if (http_socket.on_writable) |callback| {
         var response = HttpResponse.create(socket.?);
 
@@ -174,7 +172,7 @@ pub fn onHttpSocketClose(socket: ?*usockets.us_socket_t, code: i32, reason: ?*an
     _ = code;
     _ = reason;
 
-    // Get HttpSocket and invoke onAborted callback if set (Phase 4)
+    // Get HttpSocket and invoke onAborted callback if set
     const http_socket: *HttpSocket = @ptrCast(@alignCast(usockets.us_socket_ext(SSL, socket)));
 
     // Call user's onAborted callback if connection was aborted unexpectedly
