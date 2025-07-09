@@ -27,7 +27,7 @@ pub const HttpRequest = struct {
 
     /// Function to get the value of the first header with the given name.
     /// Performs a case-insensitive comparison for the header name.
-    pub fn getHeader(self: HttpRequest, name_to_find: []const u8) ?[]const u8 {
+    pub fn getHeader(self: *const HttpRequest, name_to_find: []const u8) ?[]const u8 {
         // TODO: This is likely slow when headers are large. Consider other options (e.g. a hash map or bloom filter) for faster lookups.
         for (self.headers) |header| {
             if (std.ascii.eqlIgnoreCase(header.name, name_to_find)) {
@@ -36,6 +36,89 @@ pub const HttpRequest = struct {
         }
         return null;
     }
+
+    /// Check if request is keep-alive
+    pub fn isKeepAlive(self: *const HttpRequest) bool {
+        return self.connection == .KeepAlive;
+    }
+
+    /// Check if request has chunked transfer encoding
+    pub fn isChunked(self: *const HttpRequest) bool {
+        if (self.getHeader("Transfer-Encoding")) |encoding| {
+            return std.ascii.eqlIgnoreCase(encoding, "chunked");
+        }
+        return false;
+    }
+
+    // /// Get Content-Length as integer
+    // pub fn getContentLength(self: HttpRequest) ?usize {
+    //     if (self.getHeader("Content-Length")) |length_str| {
+    //         return std.fmt.parseInt(usize, length_str, 10) catch null;
+    //     }
+    //     return null;
+    // }
+
+    // /// Get request body size if available (returns 0 for chunked encoding)
+    // pub fn getBodySize(self: *HttpRequest) usize {
+    //     if (self.isChunked()) {
+    //         return 0; // Unknown size for chunked encoding
+    //     }
+    //     return self.getContentLength() orelse 0;
+    // }
+
+    // /// Check if the request method supports a body
+    // pub fn methodAllowsBody(self: HttpRequest) bool {
+    //     return std.ascii.eqlIgnoreCase(self.method, "POST") or
+    //         std.ascii.eqlIgnoreCase(self.method, "PUT") or
+    //         std.ascii.eqlIgnoreCase(self.method, "PATCH") or
+    //         std.ascii.eqlIgnoreCase(self.method, "DELETE");
+    // }
+
+    // /// Validate request basic structure
+    // pub fn isValid(self: HttpRequest) bool {
+    //     // Basic validation: must have method and path
+    //     if (self.method.len == 0 or self.path.len == 0) {
+    //         return false;
+    //     }
+
+    //     // Path must start with /
+    //     if (self.path[0] != '/') {
+    //         return false;
+    //     }
+
+    //     // If Content-Length is specified and method doesn't allow body, it's invalid
+    //     if (self.getContentLength() != null and !self.methodAllowsBody()) {
+    //         return false;
+    //     }
+
+    //     return true;
+    // }
+
+    // /// Get the path without query parameters
+    // pub fn getPathOnly(self: HttpRequest) []const u8 {
+    //     if (std.mem.indexOf(u8, self.path, "?")) |query_start| {
+    //         return self.path[0..query_start];
+    //     }
+    //     return self.path;
+    // }
+
+    // /// Get the query string (everything after ?)
+    // pub fn getQueryString(self: HttpRequest) ?[]const u8 {
+    //     if (std.mem.indexOf(u8, self.path, "?")) |query_start| {
+    //         if (query_start + 1 < self.path.len) {
+    //             return self.path[query_start + 1 ..];
+    //         }
+    //     }
+    //     return null;
+    // }
+
+    // /// Check if request has a specific query parameter
+    // pub fn hasQueryParam(self: HttpRequest, param_name: []const u8) bool {
+    //     if (self.getQueryString()) |query| {
+    //         return std.mem.indexOf(u8, query, param_name) != null;
+    //     }
+    //     return false;
+    // }
 };
 
 /// Errors that can occur during request parsing.
