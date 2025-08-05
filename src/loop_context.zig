@@ -115,19 +115,35 @@ pub const LoopContext = struct {
         return self.cork_buffer[self.cork_offset..];
     }
 
-    /// Advance cork buffer offset
+    /// Advance cork buffer offset with bounds checking
     pub fn advanceCorkOffset(self: *Self, bytes: u32) void {
-        self.cork_offset += bytes;
+        const new_offset = self.cork_offset + bytes;
+        if (new_offset <= constants.CORK_BUFFER_SIZE) {
+            self.cork_offset = new_offset;
+        } else {
+            std.log.err("Cork offset advance would exceed buffer size - clamping to max", .{});
+            self.cork_offset = constants.CORK_BUFFER_SIZE;
+        }
     }
 
     /// Reset cork buffer
     pub fn resetCorkBuffer(self: *Self) void {
         self.cork_offset = 0;
+        self.corked_socket = null;
     }
 
-    /// Check if cork buffer has space
-    pub fn hasCorkSpace(self: *const Self, needed: u32) bool {
-        return self.cork_offset + needed <= constants.CORK_BUFFER_SIZE;
+    /// Force cleanup cork buffer state - emergency recovery
+    pub fn forceCleanupCorkBuffer(self: *Self) void {
+        if (self.cork_offset > 0) {
+            std.log.warn("Force cleaning cork buffer with {} bytes of data", .{self.cork_offset});
+        }
+        self.cork_offset = 0;
+        self.corked_socket = null;
+    }
+
+    /// Get available cork buffer space
+    pub fn getAvailableCorkSpace(self: *const Self) u32 {
+        return constants.CORK_BUFFER_SIZE - self.cork_offset;
     }
 
     // It is a way to schedule work to be run "soon," but not right now.

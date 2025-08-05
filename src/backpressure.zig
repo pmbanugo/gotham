@@ -20,16 +20,21 @@ pub const BackPressure = struct {
 
     // Erase bytes from the beginning with lazy deallocation optimization.
     /// Always erase a minimum of 1/32th the current backpressure
-    pub fn erase(self: *BackPressure, erase_length: u32) void {
-        self.pending_removal += erase_length;
+    pub fn erase(self: *BackPressure, erase_length: usize) void {
+        const erase_u32 = if (erase_length > std.math.maxInt(u32)) std.math.maxInt(u32) else @as(u32, @intCast(erase_length));
+        self.pending_removal += erase_u32;
 
         // Always erase a minimum of 1/32th the current backpressure
         if (self.pending_removal > (self.buffer.items.len >> 5)) {
             // Perform the actual removal by moving data
-            const remaining_len = self.buffer.items.len - self.pending_removal;
-            if (remaining_len > 0) {
-                // Move remaining data to front of buffer
-                std.mem.copyForwards(u8, self.buffer.items[0..remaining_len], self.buffer.items[self.pending_removal..]); // TODO: would swapRemove() or orderedRemove() be better?
+            const remaining_len = if (self.buffer.items.len > self.pending_removal)
+                self.buffer.items.len - self.pending_removal
+            else
+                0;
+
+            if (remaining_len > 0 and self.pending_removal < self.buffer.items.len) {
+                // Use memmove-style operation for potentially overlapping regions
+                std.mem.copyBackwards(u8, self.buffer.items[0..remaining_len], self.buffer.items[self.pending_removal..]);
             }
 
             // Shrink buffer and reset pending removal
@@ -40,7 +45,7 @@ pub const BackPressure = struct {
 
     /// Get effective length (buffer length - pending removal)
     pub fn length(self: *const BackPressure) usize {
-        return self.buffer.items.len - self.pending_removal;
+        return if (self.buffer.items.len > self.pending_removal) self.buffer.items.len - self.pending_removal else 0;
     }
 
     /// Get total buffer length including pending removal (useful for debugging/metrics)
@@ -50,12 +55,18 @@ pub const BackPressure = struct {
 
     /// Get pointer to effective data (after pending removal offset). See mutable - dataMut
     pub fn data(self: *const BackPressure) []const u8 {
-        return self.buffer.items[self.pending_removal..];
+        return if (self.pending_removal < self.buffer.items.len)
+            self.buffer.items[self.pending_removal..]
+        else
+            self.buffer.items[self.buffer.items.len..]; // Empty slice
     }
 
     /// Get mutable pointer to effective data
     pub fn dataMut(self: *BackPressure) []u8 {
-        return self.buffer.items[self.pending_removal..];
+        return if (self.pending_removal < self.buffer.items.len)
+            self.buffer.items[self.pending_removal..]
+        else
+            self.buffer.items[self.buffer.items.len..]; // Empty slice
     }
 
     /// Clear the entire buffer and reset state

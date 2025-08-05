@@ -29,10 +29,14 @@ pub fn HttpResponse(comptime SSL: bool) type {
         }
 
         /// Get the HttpResponseData for this response (equivalent to getHttpResponseData in uWS)
-        fn getHttpResponseData(self: *const Self) *HttpResponseData_Type {
-            // Get the socket's extension data and cast it directly to HttpResponseData
-            // socket extension stores HttpResponseData directly
-            return @ptrCast(@alignCast(c.us_socket_ext(@intFromBool(SSL), self.async_socket.socket)));
+        fn getHttpResponseData(self: *const Self) ?*HttpResponseData_Type {
+            // Get the socket's extension data and validate before casting
+            const socket_ext = c.us_socket_ext(constants.sslParam(SSL), self.async_socket.socket);
+            if (socket_ext == null) {
+                log.err("Socket extension is null when accessing HttpResponseData", .{});
+                return null;
+            }
+            return @ptrCast(@alignCast(socket_ext));
         }
 
         /// Write an unsigned 32-bit integer in hex
@@ -69,16 +73,23 @@ pub fn HttpResponse(comptime SSL: bool) type {
         }
 
         pub fn writeStatus(self: *Self, status: []const u8) *Self {
-            const http_response_data_ptr = self.getHttpResponseData();
+            log.debug("writeStatus() called with status: '{s}'", .{status});
+
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot write status - HttpResponseData is null", .{});
+                return self;
+            };
 
             // Do not allow writing more than one status
             if (http_response_data_ptr.state.status_called) {
+                log.debug("writeStatus called but status already written, ignoring", .{});
                 return self;
             }
 
             // Update status
             http_response_data_ptr.state.status_called = true;
 
+            log.debug("Writing HTTP status line: 'HTTP/1.1 {s}'", .{status});
             _ = self.async_socket.write("HTTP/1.1 ", false, 0);
             _ = self.async_socket.write(status, false, 0);
             _ = self.async_socket.write("\r\n", false, 0);
@@ -90,6 +101,7 @@ pub fn HttpResponse(comptime SSL: bool) type {
         pub fn writeHeader(self: *Self, key: []const u8, value: []const u8) *Self {
             _ = self.writeStatus(HTTP_200_OK);
 
+            log.debug("Writing header: '{s}: {s}'", .{ key, value });
             _ = self.async_socket.write(key, false, 0);
             _ = self.async_socket.write(": ", false, 0);
             _ = self.async_socket.write(value, false, 0);
@@ -120,24 +132,32 @@ pub fn HttpResponse(comptime SSL: bool) type {
                 return true;
             }
 
-            const response_data = self.getHttpResponseData();
+            const response_data = self.getHttpResponseData() orelse {
+                log.err("Cannot write data - HttpResponseData is null", .{});
+                return false;
+            };
 
             if (!response_data.state.write_called) {
                 // Write mark on first call to write
                 self.writeMark();
 
                 _ = self.writeHeader("Transfer-Encoding", "chunked");
+                _ = self.async_socket.write("\r\n", false, 0); // End headers before first chunk
                 response_data.state.write_called = true;
             }
 
-            _ = self.async_socket.write("\r\n", false, 0);
+            // Write chunk size in hex, then CRLF, then data
             self.writeUnsignedHex(@intCast(data.len));
             _ = self.async_socket.write("\r\n", false, 0);
 
             const write_result = self.async_socket.write(data, false, 0);
+
+            // Write CRLF after chunk data
+            _ = self.async_socket.write("\r\n", false, 0);
+
             if (write_result.failed) {
                 // Set timeout on failure
-                c.us_socket_timeout(@intFromBool(SSL), self.async_socket.socket, constants.HTTP_TIMEOUT_S);
+                c.us_socket_timeout(constants.sslParam(SSL), self.async_socket.socket, constants.HTTP_TIMEOUT_S);
             }
 
             // If we did not fail the write, accept more
@@ -147,14 +167,17 @@ pub fn HttpResponse(comptime SSL: bool) type {
         /// the core of response handling
         /// Returns true on success, indicating that it might be feasible to write more data.
         /// Will start timeout if stream reaches totalSize or write failure.
-        fn internalEnd(self: *Self, data: []const u8, total_size: usize, optional: bool, allow_content_length: bool, close_connection: bool) bool {
+        fn internalEnd(self: *Self, data: []const u8, total_size: usize, optional: bool, should_flush: bool, close_connection: bool) bool {
             // Write status if not already done
             _ = self.writeStatus(HTTP_200_OK);
 
             // If no total size given then assume this chunk is everything
             const computed_total_size = if (total_size == 0) data.len else total_size;
 
-            const response_data = self.getHttpResponseData();
+            const response_data = self.getHttpResponseData() orelse {
+                log.err("Cannot end response - HttpResponseData is null", .{});
+                return false;
+            };
 
             // In some cases, such as when refusing huge data we want to close the connection when drained
             if (close_connection) {
@@ -173,16 +196,16 @@ pub fn HttpResponse(comptime SSL: bool) type {
 
                 // Do not allow sending 0 chunk here
                 if (data.len > 0) {
-                    _ = self.async_socket.write("\r\n", false, 0);
                     self.writeUnsignedHex(@intCast(data.len));
                     _ = self.async_socket.write("\r\n", false, 0);
 
                     // Ignoring optional for now
                     _ = self.async_socket.write(data, false, 0);
+                    _ = self.async_socket.write("\r\n", false, 0);
                 }
 
                 // Terminating 0 chunk
-                _ = self.async_socket.write("\r\n0\r\n\r\n", false, 0);
+                _ = self.async_socket.write("0\r\n\r\n", false, 0);
 
                 response_data.markDone();
 
@@ -199,22 +222,17 @@ pub fn HttpResponse(comptime SSL: bool) type {
                 }
 
                 // tryEnd can never fail when in chunked mode, since we do not have tryWrite (yet), only write
-                c.us_socket_timeout(@intFromBool(SSL), self.async_socket.socket, constants.HTTP_TIMEOUT_S);
+                c.us_socket_timeout(constants.sslParam(SSL), self.async_socket.socket, constants.HTTP_TIMEOUT_S);
                 return true;
             } else {
                 // Write content-length on first call
                 if (!response_data.state.end_called) {
                     self.writeMark();
 
-                    // WebSocket upgrades does not allow content-length
-                    if (allow_content_length) {
-                        // Even zero is a valid content-length
-                        _ = self.async_socket.write("Content-Length: ", false, 0);
-                        self.writeUnsigned64(computed_total_size);
-                        _ = self.async_socket.write("\r\n\r\n", false, 0);
-                    } else {
-                        _ = self.async_socket.write("\r\n", false, 0);
-                    }
+                    // Write Content-Length for pipeline compatibility
+                    _ = self.async_socket.write("Content-Length: ", false, 0);
+                    self.writeUnsigned64(computed_total_size);
+                    _ = self.async_socket.write("\r\n\r\n", false, 0);
 
                     response_data.state.end_called = true;
                 }
@@ -250,6 +268,12 @@ pub fn HttpResponse(comptime SSL: bool) type {
                 if (response_data.offset == computed_total_size or data.len == 0) {
                     response_data.markDone();
 
+                    // Pipeline batching: flush if this is the last response in batch
+                    if (should_flush) {
+                        self.async_socket.flush();
+                        log.debug("Flushed pipeline batch to network", .{});
+                    }
+
                     // Check if we should close this socket
                     if (!self.async_socket.isCorked() and
                         response_data.state.connection_close and
@@ -268,23 +292,40 @@ pub fn HttpResponse(comptime SSL: bool) type {
 
         /// End the response with an optional data chunk
         pub fn end(self: *Self, data: []const u8, close_connection: bool) void {
-            _ = self.internalEnd(data, data.len, false, true, close_connection);
+            log.debug("end() called with data: '{s}', close_connection: {}", .{ data, close_connection });
+
+            // Check if we have pipeline requests pending to optimize batching
+            const should_flush = blk: {
+                const response_data = self.getHttpResponseData() orelse break :blk true;
+                // Flush if no more pipeline requests, or if connection will close
+                break :blk !response_data.hasPipelineRequests() or close_connection;
+            };
+
+            _ = self.internalEnd(data, data.len, false, should_flush, close_connection);
+
+            // If we didn't flush above but finished the response, the pipeline will handle flushing
+            if (!should_flush) {
+                log.debug("Response batched for pipeline - deferring flush", .{});
+            }
         }
 
         /// Try and end the response. Returns [ok, hasResponded]
         /// Starts a timeout in some cases. Returns success and completion status
         pub fn tryEnd(self: *Self, data: []const u8, total_size: usize, close_connection: bool) struct { ok: bool, has_responded: bool } {
+            // tryEnd always flushes since it's not part of pipeline batching
             const ok = self.internalEnd(data, total_size, true, true, close_connection);
             return .{ .ok = ok, .has_responded = self.hasResponded() };
         }
 
         /// End without a body (no content-length)
         pub fn endWithoutBody(self: *Self, close_connection: bool) void {
-            _ = self.internalEnd(&[_]u8{}, 0, false, false, close_connection);
+            // Always flush for non-content-length responses
+            _ = self.internalEnd(&[_]u8{}, 0, false, true, close_connection);
         }
 
         /// End without a body and a spoofed content-length
         pub fn endWithoutBodySpoofed(self: *Self, content_length: usize, close_connection: bool) void {
+            // Always flush for spoofed responses
             _ = self.internalEnd(&[_]u8{}, content_length, false, true, close_connection);
 
             // the uWS API has one endWithoutBody that takes optional content_length. The API is cleaner if it's separated into two methods. The code comment below mimics the uWS code but commented out to keep in my why I did this anyway.
@@ -303,13 +344,19 @@ pub fn HttpResponse(comptime SSL: bool) type {
 
         /// Get the current byte write offset for this Http response
         pub fn getWriteOffset(self: *const Self) usize {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot get write offset - HttpResponseData is null", .{});
+                return 0;
+            };
             return http_response_data_ptr.offset;
         }
 
         /// If you are messing around with sendfile you might want to override the offset (matching uWebSockets)
         pub fn overrideWriteOffset(self: *Self, offset: usize) *Self {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot override write offset - HttpResponseData is null", .{});
+                return self;
+            };
             http_response_data_ptr.offset = offset;
             return self;
         }
@@ -353,16 +400,19 @@ pub fn HttpResponse(comptime SSL: bool) type {
                 }
 
                 // If we have no backbuffer and we are connection close and we responded fully then close
-                const http_response_data_ptr = self.getHttpResponseData();
-                if (http_response_data_ptr.state.connection_close) {
-                    if (!http_response_data_ptr.state.response_pending) {
-                        if (self.async_socket.getBufferedAmount() == 0) {
-                            self.async_socket.shutdown();
-                            // We need to force close after sending FIN since we want to hinder
-                            // clients from keeping to send their huge data
-                            _ = self.async_socket.close();
+                if (self.getHttpResponseData()) |http_response_data_ptr| {
+                    if (http_response_data_ptr.state.connection_close) {
+                        if (!http_response_data_ptr.state.response_pending) {
+                            if (self.async_socket.getBufferedAmount() == 0) {
+                                self.async_socket.shutdown();
+                                // We need to force close after sending FIN since we want to hinder
+                                // clients from keeping to send their huge data
+                                _ = self.async_socket.close();
+                            }
                         }
                     }
+                } else {
+                    log.err("Cannot check connection close status - HttpResponseData is null", .{});
                 }
             } else {
                 // We are already corked or can't cork, so let's just call the handler
@@ -374,21 +424,30 @@ pub fn HttpResponse(comptime SSL: bool) type {
 
         /// Attach handler for writable HTTP response
         pub fn onWritable(self: *Self, handler: http_response_data.OnWritableFn) *Self {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot attach onWritable handler - HttpResponseData is null", .{});
+                return self;
+            };
             http_response_data_ptr.on_writable = handler;
             return self;
         }
 
         /// Attach handler for aborted HTTP request
         pub fn onAborted(self: *Self, handler: http_response_data.OnAbortedFn) *Self {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot attach onAborted handler - HttpResponseData is null", .{});
+                return self;
+            };
             http_response_data_ptr.on_aborted = handler;
             return self;
         }
 
         /// Attach a read handler for data sent
         pub fn onData(self: *Self, handler: http_response_data.OnDataFn) void {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot attach onData handler - HttpResponseData is null", .{});
+                return;
+            };
             http_response_data_ptr.in_stream = handler;
 
             // Always reset this counter here
@@ -397,13 +456,16 @@ pub fn HttpResponse(comptime SSL: bool) type {
 
         /// Check if we have fully responded and are ready for another request
         pub fn hasResponded(self: *const Self) bool {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot check response status - HttpResponseData is null", .{});
+                return true; // Assume responded to prevent further operations
+            };
             return !http_response_data_ptr.state.response_pending;
         }
 
         /// Immediately terminate this Http response
         pub fn close(self: *Self) void {
-            self.async_socket.close();
+            _ = self.async_socket.close();
         }
 
         // /// Perhaps a better abort than the above `close()`, if but a few more function calls just to abruptly close the socket.
@@ -521,13 +583,20 @@ pub fn HttpResponse(comptime SSL: bool) type {
 
         /// Get current HTTP response state for debugging (Zig-specific helper)
         pub fn getState(self: *const Self) http_response_data.ResponseStateFlags {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot get response state - HttpResponseData is null", .{});
+                // Return a safe default state
+                return http_response_data.ResponseStateFlags{};
+            };
             return http_response_data_ptr.state;
         }
 
         /// Check if currently in chunked transfer mode (Zig-specific debug helper)
         pub fn isChunked(self: *const Self) bool {
-            const http_response_data_ptr = self.getHttpResponseData();
+            const http_response_data_ptr = self.getHttpResponseData() orelse {
+                log.err("Cannot check chunked status - HttpResponseData is null", .{});
+                return false;
+            };
             return http_response_data_ptr.state.write_called;
         }
     };
