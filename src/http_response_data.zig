@@ -2,88 +2,9 @@ const std = @import("std");
 const c = @import("c_import.zig").c;
 const constants = @import("constants.zig");
 const async_socket_data = @import("async_socket_data.zig");
+const http_request = @import("http_request.zig");
 
 const log = std.log.scoped(.gotham);
-
-// Pipeline request structure for queueing multiple HTTP requests
-pub const PipelineRequest = struct {
-    // All strings are owned copies allocated with the pipeline allocator
-    method: []const u8,
-    path: []const u8,
-    body_chunk: []const u8,
-    headers: []Header, // Note: not const - we own these
-    minor_version: c_int,
-    connection_action: ConnectionAction,
-
-    // Memory management - track allocator used for this request
-    allocator: std.mem.Allocator,
-
-    pub fn deinit(self: *PipelineRequest) void {
-        // Free owned string data
-        self.allocator.free(self.method);
-        self.allocator.free(self.path);
-        self.allocator.free(self.body_chunk);
-
-        // Free header names and values
-        for (self.headers) |header| {
-            self.allocator.free(header.name);
-            self.allocator.free(header.value);
-        }
-        self.allocator.free(self.headers);
-    }
-
-    /// Create a pipeline request with owned copies of all data
-    pub fn initOwned(
-        allocator: std.mem.Allocator,
-        method: []const u8,
-        path: []const u8,
-        body_chunk: []const u8,
-        headers: []const Header,
-        minor_version: c_int,
-        connection_action: ConnectionAction,
-    ) !PipelineRequest {
-        // Create owned copies of all string data
-        const owned_method = try allocator.dupe(u8, method);
-        errdefer allocator.free(owned_method);
-
-        const owned_path = try allocator.dupe(u8, path);
-        errdefer allocator.free(owned_path);
-
-        const owned_body = try allocator.dupe(u8, body_chunk);
-        errdefer allocator.free(owned_body);
-
-        // Create owned copies of headers
-        const owned_headers = try allocator.alloc(Header, headers.len);
-        errdefer allocator.free(owned_headers);
-
-        var headers_initialized: usize = 0;
-        errdefer {
-            // Clean up any headers that were successfully allocated
-            for (owned_headers[0..headers_initialized]) |header| {
-                allocator.free(header.name);
-                allocator.free(header.value);
-            }
-        }
-
-        for (headers, 0..) |header, i| {
-            owned_headers[i] = Header{
-                .name = try allocator.dupe(u8, header.name),
-                .value = try allocator.dupe(u8, header.value),
-            };
-            headers_initialized += 1;
-        }
-
-        return PipelineRequest{
-            .method = owned_method,
-            .path = owned_path,
-            .body_chunk = owned_body,
-            .headers = owned_headers,
-            .minor_version = minor_version,
-            .connection_action = connection_action,
-            .allocator = allocator,
-        };
-    }
-};
 
 // Forward declarations for imports
 const ConnectionAction = @import("http_types.zig").ConnectionAction;
@@ -145,6 +66,9 @@ pub fn HttpResponseData(comptime SSL: bool) type {
         // Request-scoped arena allocator for safe memory management
         request_arena: ?std.heap.ArenaAllocator = null,
 
+        // Pipeline-specific arena allocator for pipeline requests
+        pipeline_arena: ?std.heap.ArenaAllocator = null,
+
         // Partial request buffer for incomplete HTTP requests
         partial_buffer: ?std.ArrayList(u8) = null,
 
@@ -161,7 +85,7 @@ pub fn HttpResponseData(comptime SSL: bool) type {
         total_bytes_received: u64 = 0,
 
         // HTTP/1.1 Pipeline support with static buffer for predictable performance
-        pipeline_queue: std.fifo.LinearFifo(PipelineRequest, .{ .Static = 8 }) = std.fifo.LinearFifo(PipelineRequest, .{ .Static = 8 }).init(),
+        pipeline_queue: std.fifo.LinearFifo(http_request.HttpRequest, .{ .Static = 8 }) = std.fifo.LinearFifo(http_request.HttpRequest, .{ .Static = 8 }).init(),
         pipeline_processing: bool = false,
         pipeline_depth: u32 = 0,
         pipeline_max_depth: u32 = 4, // RFC 2616 suggests reasonable limit
@@ -185,13 +109,17 @@ pub fn HttpResponseData(comptime SSL: bool) type {
                 arena.deinit();
             }
 
+            // Clean up pipeline arena if it exists (automatically cleans all pipeline requests)
+            if (self.pipeline_arena) |*arena| {
+                arena.deinit();
+            }
+
             // Clean up partial buffer if it exists
             if (self.partial_buffer) |*buffer| {
                 buffer.deinit();
             }
 
-            // Clean up any remaining pipeline requests
-            self.clearPipeline();
+            self.pipeline_queue = std.fifo.LinearFifo(http_request.HttpRequest, .{ .Static = 8 }).init();
         }
 
         /// Initialize request arena for safe memory management
@@ -201,6 +129,24 @@ pub fn HttpResponseData(comptime SSL: bool) type {
                 self.request_arena.?.deinit();
             }
             self.request_arena = std.heap.ArenaAllocator.init(base_allocator);
+        }
+
+        /// Initialize pipeline arena for pipeline requests
+        pub fn initPipelineArena(self: *Self, base_allocator: std.mem.Allocator) !void {
+            if (self.pipeline_arena != null) {
+                // Reset existing arena (cleans up all pipeline requests)
+                self.pipeline_arena.?.deinit();
+                self.clearPipelineQueue();
+            }
+            self.pipeline_arena = std.heap.ArenaAllocator.init(base_allocator);
+        }
+
+        /// Get pipeline-scoped allocator
+        pub fn getPipelineAllocator(self: *Self) ?std.mem.Allocator {
+            if (self.pipeline_arena) |*arena| {
+                return arena.allocator();
+            }
+            return null;
         }
 
         /// Get request-scoped allocator
@@ -297,8 +243,6 @@ pub fn HttpResponseData(comptime SSL: bool) type {
 
         /// Check if connection should be closed due to abuse patterns
         pub fn shouldCloseConnection(self: *const Self) bool {
-            const http_request = @import("http_request.zig");
-
             // Too many partial requests
             if (self.partial_request_count > http_request.MAX_PARTIAL_REQUESTS_PER_CONNECTION) {
                 return true;
@@ -331,8 +275,13 @@ pub fn HttpResponseData(comptime SSL: bool) type {
         // ==================== HTTP/1.1 Pipeline Management ====================
 
         /// Add a request to the pipeline queue
-        pub fn addToPipeline(self: *Self, allocator: std.mem.Allocator, pipeline_req: PipelineRequest) !bool {
-            _ = allocator; // No longer needed with static buffer
+        pub fn addToPipeline(self: *Self, allocator: std.mem.Allocator, request: http_request.HttpRequest) !bool {
+            // Initialize pipeline arena if not already done
+            if (self.pipeline_arena == null) {
+                try self.initPipelineArena(allocator);
+            }
+
+            const pipeline_allocator = self.getPipelineAllocator().?;
 
             // Safety checks
             if (self.pipeline_processing) {
@@ -352,6 +301,20 @@ pub fn HttpResponseData(comptime SSL: bool) type {
                 return false;
             }
 
+            // Create a persistent copy using the pipeline arena
+            const pipeline_req = http_request.HttpRequest.initPersistent(
+                pipeline_allocator,
+                request.method,
+                request.path,
+                request.body_chunk,
+                request.headers,
+                request.minor_version,
+                request.connection,
+            ) catch |err| {
+                log.err("Failed to create persistent pipeline request: {}", .{err});
+                return false;
+            };
+
             self.pipeline_queue.writeItem(pipeline_req) catch {
                 log.err("Failed to write to pipeline queue", .{});
                 return false;
@@ -363,7 +326,7 @@ pub fn HttpResponseData(comptime SSL: bool) type {
         }
 
         /// Get next request from pipeline
-        pub fn getNextPipelineRequest(self: *Self) ?PipelineRequest {
+        pub fn getNextPipelineRequest(self: *Self) ?http_request.HttpRequest {
             if (self.pipeline_queue.readableLength() > 0) {
                 const req = self.pipeline_queue.readItem().?;
                 self.pipeline_depth -= 1;
@@ -380,15 +343,25 @@ pub fn HttpResponseData(comptime SSL: bool) type {
             return self.pipeline_queue.readableLength() > 0;
         }
 
-        /// Clear entire pipeline (for connection close or error)
-        pub fn clearPipeline(self: *Self) void {
-            // Clean up all pending requests
-            while (self.pipeline_queue.readableLength() > 0) {
-                var req = self.pipeline_queue.readItem().?;
-                req.deinit();
-            }
+        /// Clear pipeline queue without cleanup (used when arena handles cleanup)
+        fn clearPipelineQueue(self: *Self) void {
+            self.pipeline_queue = std.fifo.LinearFifo(http_request.HttpRequest, .{ .Static = 8 }).init();
             self.pipeline_depth = 0;
             self.pipeline_processing = false;
+        }
+
+        /// Clear entire pipeline (for connection close or error)
+        pub fn clearPipeline(self: *Self) void {
+            // If we have a pipeline arena, just reset it (cleans up all requests automatically)
+            if (self.pipeline_arena) |*arena| {
+                arena.deinit();
+                self.pipeline_arena = null;
+                self.clearPipelineQueue();
+                return;
+            }
+
+            // Legacy path - should not be reached with new arena-based design
+            self.clearPipelineQueue();
         }
 
         /// Check if pipeline processing is safe (no abuse patterns)

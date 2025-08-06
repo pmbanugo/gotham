@@ -19,14 +19,17 @@ pub const ParseResult = struct {
 /// Result of parsing multiple pipelined HTTP requests
 pub const PipelineParseResult = struct {
     first_request: ?http_request.HttpRequest,
-    pipeline_requests: []http_response_data.PipelineRequest,
+    pipeline_requests: []http_request.HttpRequest,
     remaining_buffer: []const u8,
+    allocator: std.mem.Allocator, // Track allocator for cleanup
 
     /// Clean up all pipeline requests
     pub fn deinit(self: *PipelineParseResult) void {
         for (self.pipeline_requests) |*req| {
-            req.deinit();
+            req.deinit(self.allocator);
         }
+        // Free the slice itself
+        self.allocator.free(self.pipeline_requests);
     }
 };
 
@@ -52,7 +55,7 @@ pub const HttpParser = struct {
 
         var current_buffer = buffer;
         var first_request: ?http_request.HttpRequest = null;
-        var pipeline_requests = std.ArrayList(http_response_data.PipelineRequest).init(allocator);
+        var pipeline_requests = std.ArrayList(http_request.HttpRequest).init(allocator);
         defer pipeline_requests.deinit(); // Clean up on error
 
         var request_count: u32 = 0;
@@ -81,11 +84,11 @@ pub const HttpParser = struct {
                 first_request = parse_result.request;
                 log.debug("Set first request: {s} {s}", .{ parse_result.request.method, parse_result.request.path });
             } else {
-                // This is an additional pipelined request - create pipeline entry
+                // This is an additional pipelined request - create persistent copy
                 log.debug("Processing additional pipelined request: {s} {s}", .{ parse_result.request.method, parse_result.request.path });
 
-                // Create pipeline request with owned data copies
-                const pipeline_req = http_response_data.PipelineRequest.initOwned(
+                // Create persistent request with owned data copies
+                const pipeline_req = http_request.HttpRequest.initPersistent(
                     allocator,
                     parse_result.request.method,
                     parse_result.request.path,
@@ -103,7 +106,7 @@ pub const HttpParser = struct {
                     log.err("Failed to add pipeline request to list: {}", .{err});
                     // Clean up the request we just created
                     var cleanup_req = pipeline_req;
-                    cleanup_req.deinit();
+                    cleanup_req.deinit(allocator);
                     break;
                 };
             }
@@ -123,6 +126,7 @@ pub const HttpParser = struct {
             .first_request = first_request,
             .pipeline_requests = owned_pipeline_requests,
             .remaining_buffer = current_buffer,
+            .allocator = allocator,
         };
     }
 

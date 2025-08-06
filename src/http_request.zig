@@ -37,6 +37,22 @@ pub const HttpRequest = struct {
         return false;
     }
 
+    /// Clean up owned data - only call this for requests created with initOwned
+    /// For arena-allocated requests, just reset the arena instead
+    pub fn deinit(self: *HttpRequest, allocator: std.mem.Allocator) void {
+        // Free owned string data
+        allocator.free(self.method);
+        allocator.free(self.path);
+        allocator.free(self.body_chunk);
+
+        // Free header names and values
+        for (self.headers) |header| {
+            allocator.free(header.name);
+            allocator.free(header.value);
+        }
+        allocator.free(self.headers);
+    }
+
     /// Initialize with owned data from arena allocator for memory safety
     pub fn initOwned(
         arena_allocator: std.mem.Allocator,
@@ -82,6 +98,68 @@ pub const HttpRequest = struct {
                 request.connection = .Close;
             }
         }
+
+        return request;
+    }
+
+    /// Initialize with persistent owned data for pipeline requests
+    /// Caller must call deinit() with the same allocator
+    pub fn initPersistent(
+        allocator: std.mem.Allocator,
+        method: []const u8,
+        path: []const u8,
+        body_chunk: []const u8,
+        headers: []const Header,
+        minor_version: c_int,
+        connection_action: ConnectionAction,
+    ) !HttpRequest {
+        // Validate sizes for safety
+        if (method.len > MAX_URI_SIZE) return ParseError.UriTooLarge;
+        if (path.len > MAX_URI_SIZE) return ParseError.UriTooLarge;
+        if (headers.len > MAX_HEADERS) return ParseError.TooManyHeaders;
+
+        // Create owned copies of all string data
+        const owned_method = try allocator.dupe(u8, method);
+        errdefer allocator.free(owned_method);
+
+        const owned_path = try allocator.dupe(u8, path);
+        errdefer allocator.free(owned_path);
+
+        const owned_body = try allocator.dupe(u8, body_chunk);
+        errdefer allocator.free(owned_body);
+
+        // Create owned copies of headers
+        const owned_headers = try allocator.alloc(Header, headers.len);
+        errdefer allocator.free(owned_headers);
+
+        var headers_initialized: usize = 0;
+        errdefer {
+            // Clean up any headers that were successfully allocated
+            for (owned_headers[0..headers_initialized]) |header| {
+                allocator.free(header.name);
+                allocator.free(header.value);
+            }
+        }
+
+        for (headers, 0..) |header, i| {
+            if (header.name.len > MAX_HEADER_SIZE or header.value.len > MAX_HEADER_SIZE) {
+                return ParseError.HeaderTooLarge;
+            }
+            owned_headers[i] = Header{
+                .name = try allocator.dupe(u8, header.name),
+                .value = try allocator.dupe(u8, header.value),
+            };
+            headers_initialized += 1;
+        }
+
+        const request = HttpRequest{
+            .method = owned_method,
+            .path = owned_path,
+            .body_chunk = owned_body,
+            .headers = owned_headers,
+            .minor_version = minor_version,
+            .connection = connection_action,
+        };
 
         return request;
     }

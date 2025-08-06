@@ -219,34 +219,20 @@ pub fn AppContext(comptime SSL: bool) type {
                 for (parse_results.pipeline_requests) |pipeline_req| {
                     const added = http_response_data_ptr.addToPipeline(self.allocator, pipeline_req) catch |err| {
                         log.err("Failed to add request to pipeline: {}", .{err});
-                        // Clean up remaining requests
-                        var cleanup_req = pipeline_req;
-                        cleanup_req.deinit();
                         break;
                     };
 
                     if (added) {
                         added_count += 1;
                     } else {
-                        // Pipeline full - clean up this request and stop adding more
-                        var cleanup_req = pipeline_req;
-                        cleanup_req.deinit();
+                        // Pipeline full - stop adding more
                         log.debug("Pipeline full, stopped adding requests", .{});
                         break;
                     }
                 }
             } else {
-                log.debug("Pipeline not safe, cleaning up {} requests", .{parse_results.pipeline_requests.len});
-                // Clean up all pipeline requests since we can't use them
-                for (parse_results.pipeline_requests) |pipeline_req| {
-                    var cleanup_req = pipeline_req;
-                    cleanup_req.deinit();
-                }
+                log.debug("Pipeline not safe, discarding {} requests", .{parse_results.pipeline_requests.len});
             }
-
-            // Prevent double cleanup by clearing the slice
-            // (we've already handled all requests above)
-            parse_results.pipeline_requests = &[_]http_response_data.PipelineRequest{};
 
             return .{
                 .first_request = parse_results.first_request,
@@ -509,39 +495,14 @@ pub fn AppContext(comptime SSL: bool) type {
             http_response_data_ptr.pipeline_processing = true;
             defer http_response_data_ptr.pipeline_processing = false;
 
-            // Ensure pipeline request is cleaned up on error
-            errdefer {
-                var cleanup_req = pipeline_req;
-                cleanup_req.deinit();
-            }
-
             // Reset HTTP response data for new request
             http_response_data_ptr.resetForNewRequest();
 
             // Initialize request arena for memory safety
             try http_response_data_ptr.initRequestArena(self.allocator);
-            const request_allocator = http_response_data_ptr.getRequestAllocator().?;
 
-            // Convert PipelineRequest back to HttpRequest
-            var request = http_request.HttpRequest.initOwned(
-                request_allocator,
-                pipeline_req.method,
-                pipeline_req.path,
-                pipeline_req.body_chunk,
-                pipeline_req.headers,
-                pipeline_req.minor_version,
-            ) catch |err| {
-                log.err("Failed to convert pipeline request to HttpRequest: {}", .{err});
-                // Clean up the pipeline request
-                var cleanup_req = pipeline_req;
-                cleanup_req.deinit();
-                return;
-            };
-            request.connection = pipeline_req.connection_action;
-
-            // Clean up the pipeline request data (we've copied everything we need)
-            var cleanup_req = pipeline_req;
-            cleanup_req.deinit();
+            // Use the pipeline request directly (no conversion needed)
+            var request = pipeline_req;
 
             // Increment request count for this connection
             http_response_data_ptr.request_count += 1;
