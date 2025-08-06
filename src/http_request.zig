@@ -53,9 +53,9 @@ pub const HttpRequest = struct {
         allocator.free(self.headers);
     }
 
-    /// Initialize with owned data from arena allocator for memory safety
+    /// Initialize with owned data using StackFallbackAllocator for memory efficiency
     pub fn initOwned(
-        arena_allocator: std.mem.Allocator,
+        allocator: std.mem.Allocator,
         method: []const u8,
         path: []const u8,
         body_chunk: []const u8,
@@ -68,9 +68,9 @@ pub const HttpRequest = struct {
         if (headers.len > MAX_HEADERS) return ParseError.TooManyHeaders;
 
         // Allocate owned copies of all string data
-        const owned_method = try arena_allocator.dupe(u8, method);
-        const owned_path = try arena_allocator.dupe(u8, path);
-        const owned_body = try arena_allocator.dupe(u8, body_chunk);
+        const owned_method = try allocator.dupe(u8, method);
+        const owned_path = try allocator.dupe(u8, path);
+        const owned_body = try allocator.dupe(u8, body_chunk);
 
         var request = HttpRequest{
             .method = owned_method,
@@ -86,8 +86,8 @@ pub const HttpRequest = struct {
                 return ParseError.HeaderTooLarge;
             }
             request._header_storage[i] = Header{
-                .name = try arena_allocator.dupe(u8, header.name),
-                .value = try arena_allocator.dupe(u8, header.value),
+                .name = try allocator.dupe(u8, header.name),
+                .value = try allocator.dupe(u8, header.value),
             };
         }
         request.headers = request._header_storage[0..headers.len];
@@ -189,12 +189,15 @@ pub const MAX_PARTIAL_ACCUMULATION_TIME_MS = 30000; // 30s max time to accumulat
 pub const MAX_PARTIAL_REQUESTS_PER_CONNECTION = 3; // Maximum partial requests before closing connection
 
 /// Safe HTTP request parsing with memory ownership and buffer overflow protection
-/// Uses arena allocator to ensure memory safety - no dangling pointers
+/// Uses StackFallbackAllocator (4KB stack buffer) with arena fallback for optimal performance
 pub fn parseRequestSafe(
-    arena_allocator: std.mem.Allocator,
+    fallback_allocator: std.mem.Allocator,
     buffer: []const u8,
     previous_buffer_len: usize,
 ) ParseError!struct { request: HttpRequest, consumed: usize } {
+    // Use 4KB stack buffer for typical requests, fallback to heap for large ones
+    var stack_fallback = std.heap.stackFallback(4096, fallback_allocator);
+    const allocator = stack_fallback.get();
     // Safety checks
     if (buffer.len > MAX_REQUEST_SIZE) {
         return ParseError.RequestTooLarge;
@@ -267,9 +270,9 @@ pub fn parseRequestSafe(
         };
     }
 
-    // Create owned request using arena allocator
+    // Create owned request using StackFallbackAllocator
     const request = try HttpRequest.initOwned(
-        arena_allocator,
+        allocator,
         method_ptr[0..method_len],
         path_ptr[0..path_len],
         buffer[consumed_by_headers..], // body_chunk

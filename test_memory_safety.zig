@@ -5,11 +5,11 @@ test "memory safety - owned request data" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const allocator = arena.allocator();
+    const fallback_allocator = arena.allocator();
 
     const request_data = "GET /test HTTP/1.1\r\nHost: example.com\r\nContent-Length: 0\r\n\r\n";
 
-    const result = try http_request.parseRequestSafe(allocator, request_data, 0);
+    const result = try http_request.parseRequestSafe(fallback_allocator, request_data, 0);
     const request = result.request;
 
     // Verify all data is properly owned
@@ -34,7 +34,7 @@ test "buffer overflow protection" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const allocator = arena.allocator();
+    const fallback_allocator = arena.allocator();
 
     // Create a request that exceeds MAX_REQUEST_SIZE
     var large_request = std.ArrayList(u8).init(std.testing.allocator);
@@ -47,7 +47,7 @@ test "buffer overflow protection" {
     }
     try large_request.appendSlice(" HTTP/1.1\r\n\r\n");
 
-    const result = http_request.parseRequestSafe(allocator, large_request.items, 0);
+    const result = http_request.parseRequestSafe(fallback_allocator, large_request.items, 0);
     try std.testing.expectError(http_request.ParseError.UriTooLarge, result);
 }
 
@@ -55,11 +55,11 @@ test "partial request handling" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const allocator = arena.allocator();
+    const fallback_allocator = arena.allocator();
 
     // Partial request - missing final CRLF
     const partial_data = "GET /test HTTP/1.1\r\nHost: example.com\r\n";
 
-    const result = http_request.parseRequestSafe(allocator, partial_data, 0);
+    const result = http_request.parseRequestSafe(fallback_allocator, partial_data, 0);
     try std.testing.expectError(http_request.ParseError.PartialRequest, result);
 }

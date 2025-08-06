@@ -35,9 +35,9 @@ pub const PipelineParseResult = struct {
 
 /// Unified HTTP Parser for single and pipelined requests
 pub const HttpParser = struct {
-    /// Parse a single HTTP request safely using arena allocator
-    pub fn parseSingle(arena_allocator: std.mem.Allocator, buffer: []const u8) !ParseResult {
-        const result = try http_request.parseRequestSafe(arena_allocator, buffer, 0);
+    /// Parse a single HTTP request safely using StackFallbackAllocator
+    pub fn parseSingle(fallback_allocator: std.mem.Allocator, buffer: []const u8) !ParseResult {
+        const result = try http_request.parseRequestSafe(fallback_allocator, buffer, 0);
         return ParseResult{
             .request = result.request,
             .consumed = result.consumed,
@@ -47,7 +47,7 @@ pub const HttpParser = struct {
     /// Parse multiple HTTP requests from buffer with pipeline support
     pub fn parsePipelined(
         allocator: std.mem.Allocator,
-        arena_allocator: std.mem.Allocator,
+        fallback_allocator: std.mem.Allocator,
         buffer: []const u8,
         max_requests: u32,
     ) !PipelineParseResult {
@@ -64,7 +64,7 @@ pub const HttpParser = struct {
             log.debug("Parsing attempt with buffer length: {}, attempt: {}", .{ current_buffer.len, request_count + 1 });
 
             // Try to parse a complete HTTP request
-            const parse_result = parseSingle(arena_allocator, current_buffer) catch |err| switch (err) {
+            const parse_result = parseSingle(fallback_allocator, current_buffer) catch |err| switch (err) {
                 http_request.ParseError.PartialRequest => {
                     // No more complete requests in buffer
                     log.debug("Partial request detected, stopping pipeline parsing", .{});
@@ -179,10 +179,10 @@ test "HttpParser single request parsing" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
 
-    const allocator = arena.allocator();
+    const fallback_allocator = arena.allocator();
     const request_data = "GET /test HTTP/1.1\r\nHost: example.com\r\n\r\n";
 
-    const result = try HttpParser.parseSingle(allocator, request_data);
+    const result = try HttpParser.parseSingle(fallback_allocator, request_data);
 
     try std.testing.expectEqualSlices(u8, "GET", result.request.method);
     try std.testing.expectEqualSlices(u8, "/test", result.request.path);
