@@ -14,16 +14,7 @@ Its goal is to provide a robust foundation for developers who need a fast and re
 
 ## Current Status
 
-Gotham is in early development but functional for experimentation and hobby projects. Here's what's currently available:
-
-- ✅ Basic HTTP/1.x server implementation
-- ✅ Custom request handler support
-- ✅ High-performance async I/O using uSockets
-- ✅ Simple response writing API
-- ❌ No built-in routing system (custom handlers required)
-- ❌ No TLS/HTTPS support yet
-
-The library is transitioning from experimental code to a usable library interface. Performance testing shows promising results (~122k req/s, single-threaded), but more optimization and features are planned.
+Gotham is in early development but functional for experimentation and hobby projects. I'm stopping active development until Zig's I/O interface is ready to use, probably with version 0.16.
 
 ## Getting Started
 
